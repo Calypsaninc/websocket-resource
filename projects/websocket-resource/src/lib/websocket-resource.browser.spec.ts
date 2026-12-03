@@ -136,6 +136,7 @@ describe('webSocketResource in a browser', () => {
     await until(() => {
       expect(buffers.value()).toBe('protocol:chat');
     });
+    expect(buffers.protocol()).toBe('chat');
     const bytes = new Uint8Array(1024 * 1024).map((_, index) => index % 251);
     buffers.send(bytes);
     await until(() => {
@@ -196,7 +197,7 @@ describe('webSocketResource in a browser', () => {
     expect(closed.wasClean).toBe(true);
   });
 
-  it('keeps its value when the server closes it with the handshake', async () => {
+  it('keeps its value on clean 1000 close and enters error on clean non-1000 close', async () => {
     const chat = create(`${origin}/chat`);
     await until(() => {
       expect(chat.status()).toBe('resolved');
@@ -205,13 +206,28 @@ describe('webSocketResource in a browser', () => {
     await until(() => {
       expect(chat.value()).toBe('last');
     });
-    chat.send('close 4001 bye');
+    chat.send('close 1000 bye');
     await until(() => {
       expect(chat.readyState()).toBe(WebSocket.CLOSED);
     });
     expect(chat.status()).toBe('resolved');
     expect(chat.value()).toBe('last');
-    expect((await socketAt(0).closed).code).toBe(4001);
+    expect(chat.protocol()).toBe('');
+    expect((await socketAt(0).closed).code).toBe(1000);
+    expect(() => {
+      chat.send('after-close');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
+
+    const kicked = create(`${origin}/chat`);
+    await until(() => {
+      expect(kicked.status()).toBe('resolved');
+    });
+    kicked.send('close 4001 bye');
+    await until(() => {
+      expect(kicked.status()).toBe('error');
+    });
+    expect(kicked.error()).toEqual(new WebSocketResourceError(4001, 'bye'));
+    expect((await socketAt(1).closed).code).toBe(4001);
   });
 
   it('is an error with code 1006 when the handshake is refused', async () => {
@@ -234,6 +250,9 @@ describe('webSocketResource in a browser', () => {
     });
     expect(chat.error()).toBeInstanceOf(WebSocketResourceError);
     expect(chat.error()).toMatchObject({ code: 1006 });
+    expect(() => {
+      chat.send('after-drop');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
   });
 
   it('reconnects after the server drops it, calls onOpen again, and works after', async () => {
