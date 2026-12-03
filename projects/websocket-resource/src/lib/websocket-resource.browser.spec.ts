@@ -109,6 +109,25 @@ describe('webSocketResource in a browser', () => {
     });
   });
 
+  it('gives onMessage each of a burst of echoes in order, where value() reads only the last', async () => {
+    const seen: number[] = [];
+    const events = create<{ seq: number }>(`${origin}/events`, {
+      parse: (data) => JSON.parse(data as string) as { seq: number },
+      onMessage: (message) => {
+        seen.push(message.seq);
+      },
+    });
+    await until(() => {
+      expect(events.status()).toBe('resolved');
+    });
+    const sent = Array.from({ length: 50 }, (_, index) => index + 1);
+    for (const seq of sent) events.send(JSON.stringify({ seq }));
+    await until(() => {
+      expect(events.value()).toEqual({ seq: 50 });
+    });
+    expect(seen).toEqual(sent);
+  });
+
   it('asks for the subprotocols, and reads binary as binaryType says', async () => {
     const buffers = create<WebSocketMessageData>(`${origin}/binary`, {
       protocols: ['chat'],

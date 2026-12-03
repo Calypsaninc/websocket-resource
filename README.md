@@ -92,6 +92,7 @@ function webSocketResource<T = WebSocketMessageData>(
   url: string | URL | (() => string | URL | undefined),
   options?: {
     parse?: (data: string | ArrayBuffer | Blob) => T;
+    onMessage?: (message: T, event: MessageEvent) => void;
     protocols?: string | string[];
     binaryType?: 'blob' | 'arraybuffer';
     defaultValue?: T;
@@ -113,6 +114,21 @@ function webSocketResource<T = WebSocketMessageData>(
 | `destroy()`    | Closes the socket with 1000, as the destruction of its injector does.                                                                                                               |
 
 Outside an injection context, pass `injector`.
+
+### Every message, or the latest
+
+`value()` is a signal, so it holds the latest message: when several arrive before anything reads it, readers see only the last. That's right for a feed of state, such as who's online or a price. When every message matters, such as events a store must apply in sequence, take them in `onMessage`. It's called with each message, in the order they arrive, once `parse` has read it and before it becomes the value:
+
+```ts
+readonly room = webSocketResource<RoomEvent>(() => this.roomUrl(), {
+  parse: (data) => JSON.parse(data as string) as RoomEvent,
+  onMessage: (event) => {
+    this.events.apply(event); // every event, in order
+  },
+});
+```
+
+`onMessage` isn't called for a message `parse` threw on. What `onMessage` throws goes to Angular's `ErrorHandler`, and the socket and the resource carry on.
 
 A `parse` that throws puts the resource in its `error` state until the next message. The resource doesn't reconnect by itself: call `reload()`, or change the URL, when `status()` is `error`.
 

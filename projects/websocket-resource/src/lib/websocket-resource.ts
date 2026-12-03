@@ -1,5 +1,7 @@
 import {
-  type Injector,
+  ErrorHandler,
+  inject,
+  Injector,
   resource,
   type ResourceRef,
   type ResourceStreamItem,
@@ -35,6 +37,16 @@ export interface WebSocketResourceOptions<T> {
    * puts the resource in its `error` state until the next message.
    */
   readonly parse?: (data: WebSocketMessageData) => T;
+  /**
+   * Called with every message, in the order they arrive, once `parse` has
+   * read it, and before it becomes the resource's value. `value()` is a
+   * signal, so readers see only the latest of several messages that arrive
+   * close together; a consumer that must see each one, such as a store that
+   * applies events in sequence, takes them here. It isn't called for a
+   * message `parse` threw on. What it throws goes to Angular's
+   * `ErrorHandler`, and the socket and the resource carry on.
+   */
+  readonly onMessage?: (message: NoInfer<T>, event: MessageEvent<WebSocketMessageData>) => void;
   /** The value before the first message arrives. */
   readonly defaultValue?: NoInfer<T>;
   /**
@@ -177,9 +189,12 @@ export function webSocketResource<T>(
   url: WebSocketResourceUrl,
   options: WebSocketResourceOptions<T> = {},
 ): WebSocketResourceRef<T | undefined> {
-  const { parse, defaultValue, protocols, binaryType, injector } = options;
+  const { parse, onMessage, defaultValue, protocols, binaryType, injector } = options;
   const readyState = signal(CLOSED);
   let socket: WebSocket | undefined;
+  // Set once the resource exists, so the injection-context check is
+  // resource()'s own; no socket opens before then.
+  let errorHandler: ErrorHandler | undefined;
 
   /**
    * Reads a message's data as the resource's value: `parse`'s result, or,
@@ -225,11 +240,21 @@ export function webSocketResource<T>(
         resolve(value);
       };
       opened.onmessage = (event: MessageEvent<WebSocketMessageData>) => {
+        let message: T;
         try {
-          value.set({ value: read(event.data) });
+          message = read(event.data);
         } catch (thrown) {
           value.set({ error: asError(thrown) });
+          return;
         }
+        if (onMessage) {
+          try {
+            onMessage(message, event);
+          } catch (thrown) {
+            errorHandler?.handleError(thrown);
+          }
+        }
+        value.set({ value: message });
       };
       opened.onclose = (event: CloseEvent) => {
         sync();
@@ -257,6 +282,7 @@ export function webSocketResource<T>(
     ...(injector ? { injector } : {}),
     stream: ({ params, abortSignal }) => connect(params, abortSignal),
   });
+  if (onMessage) errorHandler = (injector ?? inject(Injector)).get(ErrorHandler);
 
   return Object.assign(ref, {
     readyState: readyState.asReadonly(),

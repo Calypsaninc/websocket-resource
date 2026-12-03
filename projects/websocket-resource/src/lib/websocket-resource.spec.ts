@@ -1,6 +1,7 @@
 import {
   createEnvironmentInjector,
   EnvironmentInjector,
+  ErrorHandler,
   provideZonelessChangeDetection,
   signal,
 } from '@angular/core';
@@ -310,6 +311,59 @@ describe('webSocketResource', () => {
     await settle();
     expect(chat.status()).toBe('resolved');
     expect(chat.value()).toBe(7);
+  });
+
+  it('gives onMessage every message in order, though value() has only the latest', async () => {
+    const seen: number[] = [];
+    const events = create<{ seq: number }>('wss://example.com/events', {
+      parse: (data) => JSON.parse(data as string) as { seq: number },
+      onMessage: (message, event) => {
+        seen.push(message.seq);
+        expect(event.data).toBe(JSON.stringify(message));
+      },
+    });
+    await settle();
+    latest().open();
+    await settle();
+    for (const seq of [1, 2, 3]) latest().message(JSON.stringify({ seq }));
+    expect(seen).toEqual([1, 2, 3]);
+    await settle();
+    expect(events.value()).toEqual({ seq: 3 });
+  });
+
+  it('skips onMessage for a message parse threw on, and keeps the socket when onMessage throws', async () => {
+    const handled: unknown[] = [];
+    TestBed.overrideProvider(ErrorHandler, {
+      useValue: {
+        handleError: (error: unknown) => {
+          handled.push(error);
+        },
+      },
+    });
+    const seen: string[] = [];
+    const feed = create<string>('wss://example.com/feed', {
+      parse: (data) => {
+        if (data === 'bad') throw new Error('unreadable');
+        return data as string;
+      },
+      onMessage: (message) => {
+        seen.push(message);
+        if (message === 'boom') throw new Error('the consumer failed');
+      },
+    });
+    await settle();
+    latest().open();
+    await settle();
+    latest().message('bad');
+    expect(seen).toEqual([]);
+    expect(feed.status()).toBe('error');
+    latest().message('boom');
+    expect(seen).toEqual(['boom']);
+    expect(handled).toEqual([new Error('the consumer failed')]);
+    await settle();
+    expect(feed.status()).toBe('resolved');
+    expect(feed.value()).toBe('boom');
+    expect(latest().closedWith).toBeUndefined();
   });
 
   it('throws outside an injection context without an injector', () => {
