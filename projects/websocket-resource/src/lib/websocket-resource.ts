@@ -1,4 +1,5 @@
 import {
+  DestroyRef,
   ErrorHandler,
   inject,
   Injector,
@@ -97,8 +98,9 @@ export interface WebSocketReconnectOptions {
 /**
  * A socket's latest message as a resource ({@link webSocketResource}).
  * `value()` is the latest message, `status()` is `loading` while it
- * connects, `resolved` once it's open and `error` once it failed or closed
- * without the closing handshake, and `error()` says why.
+ * connects, `resolved` once it's open or closed normally with code 1000, and
+ * `error` once it failed or closed with any other code, and `error()` says
+ * why.
  */
 export type WebSocketResourceRef<T> = ResourceRef<T> & {
   /**
@@ -106,6 +108,11 @@ export type WebSocketResourceRef<T> = ResourceRef<T> & {
    * `CLOSED`, and `CLOSED` while there's no URL.
    */
   readonly readyState: Signal<number>;
+  /**
+   * The subprotocol the server chose (`socket.protocol`), or `''` when none
+   * was negotiated or no socket is open.
+   */
+  readonly protocol: Signal<string>;
   /**
    * Whether it's reconnecting: `true` from when a retry is scheduled, and
    * while that retry connects, until a socket opens, `backoff` gives up, or
@@ -131,9 +138,9 @@ export type WebSocketResourceRef<T> = ResourceRef<T> & {
 };
 
 /**
- * Why a socket's resource is in its `error` state: it failed, or it closed
- * without the closing handshake (`code` 1006), as when the network drops or
- * the server goes away, or, while a `reconnect` waits, it closed at all.
+ * Why a socket's resource is in its `error` state: it failed, it closed
+ * without the closing handshake (`code` 1006) as when the network drops or
+ * the server goes away, or it closed with any code other than 1000.
  */
 export class WebSocketResourceError extends Error {
   /**
@@ -216,6 +223,12 @@ export function exponentialBackoff(
  */
 const reconnectUnlessDone = (close: CloseEvent): boolean =>
   !(close.wasClean && close.code === NORMAL_CLOSURE);
+
+/** `WebSocket.OPEN`, written out so the module needs no `WebSocket` to load. */
+const OPEN = 1;
+
+/** `WebSocket.CLOSING`, written out so the module needs no `WebSocket` to load. */
+const CLOSING = 2;
 
 /** `WebSocket.CLOSED`, written out so the module needs no `WebSocket` to load. */
 const CLOSED = 3;
@@ -326,14 +339,19 @@ export function webSocketResource<T>(
   const backoff = reconnect?.backoff ?? exponentialBackoff();
   const when = reconnect?.when ?? reconnectUnlessDone;
   const readyState = signal(CLOSED);
+  const protocol = signal('');
   let socket: WebSocket | undefined;
   // The retry the resource is on, counting from 1, and whether one is
   // waiting or connecting; the timer of the one waiting, if any; and
-  // whether the next abort is the resource's own reload() for a retry.
+  // the URL/destroyed tracking that keeps a pending retry reload from
+  // hiding an explicit URL change, reload() or destroy().
   const attempt = signal(0);
   const reconnecting = signal(false);
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retryingReload = false;
+  let latestParams: string | URL | undefined;
+  let retryingTarget: string | URL | undefined;
+  let destroyed = false;
 
   /**
    * Calls one of the caller's callbacks, giving what it throws to Angular's
@@ -356,6 +374,7 @@ export function webSocketResource<T>(
     clearTimeout(retry);
     retry = undefined;
     retryingReload = false;
+    retryingTarget = undefined;
     reconnecting.set(false);
     attempt.set(0);
   };
@@ -389,8 +408,53 @@ export function webSocketResource<T>(
       });
       const opened = new WebSocket(to, protocols);
       socket = opened;
-      if (binaryType) opened.binaryType = binaryType;
       let open = false;
+
+      /** Detaches all socket event handlers so an aborted socket delivers no further events. */
+      const detach = (): void => {
+        opened.onopen = null;
+        opened.onmessage = null;
+        opened.onclose = null;
+      };
+
+      // A new URL, reload() or destroy() closes this socket, before the
+      // next one, if any, is opened, and stops reconnecting, unless it's
+      // the resource's own reload() for a retry on the same URL.
+      abortSignal.addEventListener('abort', () => {
+        if (retryingReload && !destroyed && Object.is(latestParams, retryingTarget)) {
+          retryingReload = false;
+          retryingTarget = undefined;
+        } else {
+          stopRetrying();
+        }
+        detach();
+        if (socket === opened) {
+          socket = undefined;
+          readyState.set(CLOSED);
+          protocol.set('');
+        }
+        if (opened.readyState < CLOSING) {
+          opened.close(NORMAL_CLOSURE);
+        }
+      });
+
+      if (binaryType) {
+        try {
+          opened.binaryType = binaryType;
+        } catch (thrown) {
+          detach();
+          if (opened.readyState < CLOSING) {
+            opened.close(NORMAL_CLOSURE);
+          }
+          if (socket === opened) {
+            socket = undefined;
+            readyState.set(CLOSED);
+            protocol.set('');
+          }
+          reject(asError(thrown));
+          return;
+        }
+      }
 
       /** Copies the socket's state into `readyState`, while it's still the resource's. */
       const sync = (): void => {
@@ -412,21 +476,44 @@ export function webSocketResource<T>(
           stopRetrying();
           return false;
         }
+        if (!Number.isFinite(delay) || delay < 0) {
+          errorHandler.handleError(
+            new RangeError(
+              `backoff must return a non-negative finite number of milliseconds, not ${String(delay)}.`,
+            ),
+          );
+          stopRetrying();
+          return false;
+        }
         clearTimeout(retry);
         attempt.set(next);
         reconnecting.set(true);
         retry = setTimeout(() => {
           retry = undefined;
-          retryingReload = ref.reload();
+          if (destroyed) {
+            stopRetrying();
+            return;
+          }
+          retryingTarget = to;
+          if (originalReload()) {
+            retryingReload = true;
+          } else {
+            stopRetrying();
+          }
         }, delay);
         return true;
       };
 
       opened.onopen = (event: Event) => {
+        if (abortSignal.aborted) return;
         open = true;
         sync();
+        if (socket === opened) {
+          protocol.set(opened.protocol);
+        }
         reconnecting.set(false);
         attempt.set(0);
+        retryingTarget = undefined;
         if (onOpen) {
           guarded(() => {
             onOpen(event);
@@ -435,6 +522,7 @@ export function webSocketResource<T>(
         resolve(value);
       };
       opened.onmessage = (event: MessageEvent<WebSocketMessageData>) => {
+        if (abortSignal.aborted) return;
         if (onMessage) {
           guarded(() => {
             onMessage(event.data, event);
@@ -450,10 +538,14 @@ export function webSocketResource<T>(
         sync();
         // A socket the resource closed itself is no longer its concern.
         if (abortSignal.aborted) return;
+        if (socket === opened) {
+          socket = undefined;
+          protocol.set('');
+        }
         // While a reconnect waits, the resource is in its error state.
         const retrying = retryAfter(event);
-        if (!retrying && event.wasClean && event.code !== ABNORMAL_CLOSURE) {
-          // A socket the server closed keeps its last value.
+        if (!retrying && event.wasClean && event.code === NORMAL_CLOSURE) {
+          // A socket the server closed normally (code 1000) keeps its last value.
           if (!open) resolve(value);
           return;
         }
@@ -461,45 +553,64 @@ export function webSocketResource<T>(
         if (open) value.set({ error });
         else reject(error);
       };
-      // A new URL, reload() or destroy() closes this socket, before the
-      // next one, if any, is opened, and stops reconnecting, unless it's
-      // the resource's own reload() for a retry.
-      abortSignal.addEventListener('abort', () => {
-        if (retryingReload) retryingReload = false;
-        else stopRetrying();
-        socket = undefined;
-        readyState.set(CLOSED);
-        opened.close(NORMAL_CLOSURE);
-      });
     });
 
   const ref = resource<T | undefined, string | URL | undefined>({
-    params: typeof url === 'function' ? url : () => url,
+    params: () => {
+      const next = typeof url === 'function' ? url() : url;
+      latestParams = next;
+      return next;
+    },
     defaultValue,
     ...(injector ? { injector } : {}),
     stream: ({ params, abortSignal }) => connect(params, abortSignal),
   });
   // Read once the resource exists, so the injection-context check is
   // resource()'s own; no socket opens, and no callback runs, before then.
-  const errorHandler = (injector ?? inject(Injector)).get(ErrorHandler);
+  const ownerInjector = injector ?? inject(Injector);
+  const errorHandler = ownerInjector.get(ErrorHandler);
+  ownerInjector.get(DestroyRef).onDestroy(() => {
+    destroyed = true;
+    stopRetrying();
+  });
+  const originalReload = ref.reload.bind(ref);
+  const originalDestroy = ref.destroy.bind(ref);
 
   return Object.assign(ref, {
     readyState: readyState.asReadonly(),
+    protocol: protocol.asReadonly(),
     reconnecting: reconnecting.asReadonly(),
     attempt: attempt.asReadonly(),
+    /**
+     * Closes any current socket with 1000, stops any pending reconnect, and
+     * connects again to the same URL.
+     *
+     * @returns Whether a reload was started.
+     */
+    reload(): boolean {
+      const started = originalReload();
+      if (started) stopRetrying();
+      return started;
+    },
+    /** Closes the socket with 1000, stops reconnecting, and destroys the resource. */
+    destroy(): void {
+      destroyed = true;
+      stopRetrying();
+      originalDestroy();
+    },
     /**
      * Sends `data` on the resource's socket.
      *
      * @param data - The message.
      * @throws A `DOMException` named `InvalidStateError` while there's no
-     *   socket, and whatever `WebSocket.send()` throws.
+     *   socket or while the socket isn't open, and whatever `WebSocket.send()` throws.
      */
     send(data: WebSocketSendData): void {
-      if (!socket) {
-        throw new DOMException(
-          "Failed to execute 'send' on 'WebSocket': There is no socket: the resource has no URL, or is closed.",
-          'InvalidStateError',
-        );
+      if (socket?.readyState !== OPEN) {
+        const message = !socket
+          ? "Failed to execute 'send' on 'WebSocket': There is no socket: the resource has no URL, or is closed."
+          : "Failed to execute 'send' on 'WebSocket': The socket is not open.";
+        throw new DOMException(message, 'InvalidStateError');
       }
       socket.send(data);
     },

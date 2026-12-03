@@ -27,6 +27,7 @@ interface FakeCloseEvent {
 class FakeSocket {
   static readonly sockets: FakeSocket[] = [];
   readyState = 0;
+  protocol = '';
   binaryType: BinaryType = 'blob';
   readonly sent: unknown[] = [];
   closedWith: number | undefined;
@@ -48,13 +49,16 @@ class FakeSocket {
   }
 
   /**
-   * Records a message, and throws, as a socket does, while it isn't open.
+   * Mirrors the WHATWG `WebSocket.send()` contract: throws only while
+   * `CONNECTING` (`readyState === 0`), and silently drops frames when
+   * `CLOSING` or `CLOSED` (`readyState >= 2`).
    *
    * @param data - The message.
-   * @throws An `Error` while the socket isn't open.
+   * @throws An `Error` while the socket is still connecting.
    */
   send(data: unknown): void {
-    if (this.readyState !== 1) throw new Error('InvalidStateError');
+    if (this.readyState === 0) throw new Error('InvalidStateError');
+    if (this.readyState !== 1) return;
     this.sent.push(data);
   }
 
@@ -68,8 +72,13 @@ class FakeSocket {
     this.readyState = 2;
   }
 
-  /** Opens the socket. */
-  open(): void {
+  /**
+   * Opens the socket.
+   *
+   * @param negotiatedProtocol - The subprotocol chosen by the server.
+   */
+  open(negotiatedProtocol = ''): void {
+    this.protocol = negotiatedProtocol;
     this.readyState = 1;
     this.onopen?.({ type: 'open' });
   }
@@ -312,13 +321,21 @@ describe('webSocketResource', () => {
     expect(closed.value()).toBe('last');
     expect(closed.readyState()).toBe(3);
 
-    // One the server closes before it opens resolves with nothing.
-    const refused = create('wss://example.com/c');
+    // One the server closes normally with code 1000 before it opens resolves with nothing.
+    const normalBeforeOpen = create('wss://example.com/c');
     await settle();
-    latest().end(4000, true);
+    latest().end(1000, true);
     await settle();
-    expect(refused.status()).toBe('resolved');
-    expect(refused.value()).toBeUndefined();
+    expect(normalBeforeOpen.status()).toBe('resolved');
+    expect(normalBeforeOpen.value()).toBeUndefined();
+
+    // One the server closes cleanly with any other code enters error with that code.
+    const refused = create('wss://example.com/d');
+    await settle();
+    latest().end(4000, true, 'policy');
+    await settle();
+    expect(refused.status()).toBe('error');
+    expect(refused.error()).toEqual(new WebSocketResourceError(4000, 'policy'));
   });
 
   it('is an error for a message parse throws on, until the next', async () => {
@@ -552,11 +569,14 @@ describe('webSocketResource', () => {
     });
     await settle();
     latest().open();
-    latest().end(4001, true);
+    latest().end(4001, true, 'sign in again');
     await wait(10);
     expect(closes).toEqual([4001]);
     expect(FakeSocket.sockets).toHaveLength(4);
-    expect(choosy.status()).toBe('resolved');
+    expect(choosy.status()).toBe('error');
+    expect(choosy.error()).toEqual(new WebSocketResourceError(4001, 'sign in again'));
+    expect(choosy.reconnecting()).toBe(false);
+    expect(choosy.attempt()).toBe(0);
   });
 
   it('gives up when backoff returns undefined, and counts again from 1 after', async () => {
@@ -854,6 +874,205 @@ describe('webSocketResource', () => {
 
   it('throws outside an injection context without an injector', () => {
     expect(() => webSocketResource('wss://example.com/chat')).toThrow(/injection context/);
+  });
+
+  it('ignores late events on an aborted socket after a URL change or destroy()', async () => {
+    const seen: unknown[] = [];
+    let opens = 0;
+    const room = signal('general');
+    const chat = create(() => `wss://example.com/rooms/${room()}`, {
+      onMessage: (data) => {
+        seen.push(data);
+      },
+      onOpen: () => {
+        opens += 1;
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    const first = latest();
+    room.set('random');
+    await settle();
+    const second = latest();
+
+    // Events arriving on the superseded socket before its close completes must be ignored.
+    first.open('chat');
+    first.message('stale');
+    expect(opens).toBe(0);
+    expect(seen).toEqual([]);
+    expect(chat.value()).toBeUndefined();
+    expect(chat.protocol()).toBe('');
+
+    second.open();
+    await settle();
+    expect(opens).toBe(1);
+    second.message('fresh');
+    expect(seen).toEqual(['fresh']);
+    expect(chat.value()).toBe('fresh');
+
+    // Also ignores events arriving after destroy().
+    chat.destroy();
+    second.message('after-destroy');
+    expect(seen).toEqual(['fresh']);
+  });
+
+  it('throws InvalidStateError when send() is called while connecting, closed, or dropped', async () => {
+    const chat = create('wss://example.com/chat');
+    await settle();
+    expect(() => {
+      chat.send('early');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
+
+    latest().open();
+    chat.send('ok');
+    expect(latest().sent).toEqual(['ok']);
+
+    latest().end(1000, true);
+    await settle();
+    expect(() => {
+      chat.send('after-clean-close');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
+
+    chat.reload();
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await settle();
+    expect(() => {
+      chat.send('after-drop');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
+  });
+
+  it('clears reconnecting() and attempt() if URL changes, becomes undefined, or destroys right as retry fires', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const reconnect = { backoff: () => 100 };
+
+    const room = signal<string | undefined>('general');
+    const moved = create(
+      () => {
+        const name = room();
+        return name ? `wss://example.com/rooms/${name}` : undefined;
+      },
+      { reconnect },
+    );
+    await settle();
+    latest().end(1006, false);
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([true, 1]);
+    // Timer fires (calls reload()) right before URL changes and Angular flushes effects.
+    await vi.advanceTimersByTimeAsync(100);
+    room.set('random');
+    await settle();
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([false, 0]);
+    expect(latest().url).toBe('wss://example.com/rooms/random');
+
+    latest().end(1006, false);
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([true, 1]);
+    await vi.advanceTimersByTimeAsync(100);
+    room.set(undefined);
+    await settle();
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([false, 0]);
+    expect(moved.status()).toBe('idle');
+
+    const destroyed = create('wss://example.com/destroyed', { reconnect });
+    await settle();
+    latest().end(1006, false);
+    expect([destroyed.reconnecting(), destroyed.attempt()]).toEqual([true, 1]);
+    await vi.advanceTimersByTimeAsync(100);
+    destroyed.destroy();
+    await settle();
+    expect([destroyed.reconnecting(), destroyed.attempt()]).toEqual([false, 0]);
+
+    const injector = createEnvironmentInjector([], TestBed.inject(EnvironmentInjector));
+    // Angular's EnvironmentInjector implements Injector rather than extending it.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- It's the injector Angular gives for this.
+    const owned = webSocketResource('wss://example.com/injector', { injector, reconnect });
+    await settle();
+    latest().end(1006, false);
+    expect([owned.reconnecting(), owned.attempt()]).toEqual([true, 1]);
+    await vi.advanceTimersByTimeAsync(100);
+    injector.destroy();
+    await settle();
+    expect([owned.reconnecting(), owned.attempt()]).toEqual([false, 0]);
+  });
+
+  it('gives invalid backoff delays (NaN, negative, Infinity) to ErrorHandler and stops retrying', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handled = handleErrors();
+    for (const badDelay of [Number.NaN, -10, Number.POSITIVE_INFINITY]) {
+      const countBefore = FakeSocket.sockets.length;
+      const chat = create('wss://example.com/bad-backoff', {
+        reconnect: { backoff: () => badDelay },
+      });
+      await settle();
+      latest().end(1006, false);
+      await wait(100);
+      expect(chat.reconnecting()).toBe(false);
+      expect(chat.attempt()).toBe(0);
+      expect(chat.status()).toBe('error');
+      expect(FakeSocket.sockets).toHaveLength(countBefore + 1);
+    }
+    expect(handled).toHaveLength(3);
+    for (const error of handled) expect(error).toBeInstanceOf(RangeError);
+  });
+
+  it('exposes the negotiated subprotocol() and resets it on close, URL change, and destroy()', async () => {
+    let seenInOnOpen = '';
+    const room = signal('general');
+    const chat = create(() => `wss://example.com/rooms/${room()}`, {
+      protocols: ['v2', 'v1'],
+      onOpen: () => {
+        seenInOnOpen = chat.protocol();
+      },
+    });
+    expect(chat.protocol()).toBe('');
+    await settle();
+    latest().open('v2');
+    expect(seenInOnOpen).toBe('v2');
+    expect(chat.protocol()).toBe('v2');
+
+    room.set('random');
+    await settle();
+    expect(chat.protocol()).toBe('');
+    latest().open('v1');
+    expect(chat.protocol()).toBe('v1');
+
+    latest().end(1000, true);
+    await settle();
+    expect(chat.protocol()).toBe('');
+
+    chat.reload();
+    await settle();
+    latest().open('v2');
+    expect(chat.protocol()).toBe('v2');
+    chat.destroy();
+    expect(chat.protocol()).toBe('');
+  });
+
+  it('closes the socket and enters error if setting binaryType throws', async () => {
+    /** A fake socket whose `binaryType` setter refuses assignment. */
+    class ThrowingSocket extends FakeSocket {
+      /**
+       * Makes `binaryType` throw on assignment.
+       *
+       * @param url - The URL.
+       * @param protocols - The subprotocols.
+       */
+      constructor(url: string, protocols?: string | string[]) {
+        super(url, protocols);
+        Object.defineProperty(this, 'binaryType', {
+          set: () => {
+            throw new Error('unsupported binaryType');
+          },
+        });
+      }
+    }
+    vi.stubGlobal('WebSocket', ThrowingSocket);
+    const chat = create('wss://example.com/binary', { binaryType: 'arraybuffer' });
+    await settle();
+    expect(latest().closedWith).toBe(1000);
+    expect(chat.readyState()).toBe(3);
+    expect(chat.status()).toBe('error');
+    expect(chat.error()?.message).toBe('unsupported binaryType');
   });
 });
 
