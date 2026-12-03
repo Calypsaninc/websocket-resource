@@ -1,0 +1,33 @@
+{
+  "name": "@calypsan/websocket-resource",
+  "version": "0.1.0",
+  "description": "A WebSocket as an Angular resource: signals, no RxJS, on the web and in AngularLynx apps",
+  "keywords": [
+    "angular",
+    "signals",
+    "resource",
+    "websocket",
+    "angular-lynx"
+  ],
+  "license": "MIT",
+  "author": "Simon Hull",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Calypsaninc/websocket-resource.git"
+  },
+  "homepage": "https://github.com/Calypsaninc/websocket-resource#readme",
+  "bugs": {
+    "url": "https://github.com/Calypsaninc/websocket-resource/issues"
+  },
+  "peerDependencies": {
+    "@angular/core": "^20.0.0 || ^21.0.0 || ^22.0.0"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/public-api.ts"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  }
+}

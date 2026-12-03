@@ -1,0 +1,43 @@
+name: Publish
+
+# Publishes the package to npm when a GitHub release is published, through
+# npm's trusted publishing (OpenID Connect, no token), with provenance.
+#
+# Off until the trusted publisher is set up on npmjs.com: the job runs only
+# while the repository variable NPM_TRUSTED_PUBLISHING is `true`.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: vars.NPM_TRUSTED_PUBLISHING == 'true'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      # Lets npm exchange the job's OIDC token for a short-lived publish
+      # token, and sign the provenance statement.
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run test:node
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run test:browser
+      - name: Publish
+        working-directory: dist/websocket-resource
+        run: npm publish --provenance --access public

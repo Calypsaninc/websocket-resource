@@ -1,0 +1,219 @@
+import { provideZonelessChangeDetection, signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import type {} from '../../testing/provided-context';
+import { afterEach, beforeEach, describe, expect, inject, it, vi } from 'vitest';
+import {
+  webSocketResource,
+  WebSocketResourceError,
+  type WebSocketMessageData,
+  type WebSocketResourceOptions,
+  type WebSocketResourceUrl,
+} from './websocket-resource';
+
+// These run in a real browser, against a real WebSocket server
+// (testing/echo-server.ts): the browser's own WebSocket, with nothing faked.
+
+const origin = inject('echoOrigin');
+
+/** Every socket the resource opened, with the close event each one got. */
+const opened: { socket: WebSocket; closed: Promise<CloseEvent> }[] = [];
+
+/** The browser's own `WebSocket`, which the recorder below extends. */
+const BrowserWebSocket = globalThis.WebSocket;
+
+/** The browser's `WebSocket`, recording each socket it opens. */
+class RecordingWebSocket extends BrowserWebSocket {
+  /**
+   * Opens a real socket, and records it.
+   *
+   * @param url - The URL.
+   * @param protocols - The subprotocols.
+   */
+  constructor(url: string | URL, protocols?: string | string[]) {
+    super(url, protocols);
+    opened.push({
+      socket: this,
+      closed: new Promise((resolve) => {
+        this.addEventListener('close', resolve);
+      }),
+    });
+  }
+}
+
+/**
+ * Ticks Angular until `check` passes, as a socket's events arrive.
+ *
+ * @param check - Assertions that pass once the state is reached.
+ * @returns A promise that settles once they pass.
+ */
+const until = (check: () => void): Promise<void> =>
+  vi.waitFor(
+    () => {
+      TestBed.tick();
+      check();
+    },
+    { timeout: 5000, interval: 10 },
+  );
+
+/**
+ * Makes a resource in the test's injection context.
+ *
+ * @param url - Its URL.
+ * @param options - Its options.
+ * @returns The resource.
+ */
+const create = <T>(url: WebSocketResourceUrl, options?: WebSocketResourceOptions<T>) =>
+  TestBed.runInInjectionContext(() => webSocketResource<T>(url, options));
+
+/**
+ * The socket opened `index`th, counting from 0.
+ *
+ * @param index - Which.
+ * @returns It, and its close event.
+ * @throws An `Error` when there's no such socket.
+ */
+const socketAt = (index: number) => {
+  const entry = opened[index];
+  if (!entry) throw new Error(`No socket ${String(index)} was opened.`);
+  return entry;
+};
+
+beforeEach(() => {
+  opened.length = 0;
+  vi.stubGlobal('WebSocket', RecordingWebSocket);
+  TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection()] });
+});
+
+afterEach(() => {
+  TestBed.resetTestingModule();
+  vi.unstubAllGlobals();
+});
+
+describe('webSocketResource in a browser', () => {
+  it('opens, sends and has each echo as its value, parsed', async () => {
+    const echo = create<{ text: string }>(`${origin}/chat`, {
+      parse: (data) => JSON.parse(data as string) as { text: string },
+    });
+    expect(echo.status()).toBe('loading');
+    await until(() => {
+      expect(echo.status()).toBe('resolved');
+    });
+    expect(echo.readyState()).toBe(WebSocket.OPEN);
+    echo.send(JSON.stringify({ text: 'hello' }));
+    await until(() => {
+      expect(echo.value()).toEqual({ text: 'hello' });
+    });
+    echo.send(JSON.stringify({ text: 'again' }));
+    await until(() => {
+      expect(echo.value()).toEqual({ text: 'again' });
+    });
+  });
+
+  it('asks for the subprotocols, and reads binary as binaryType says', async () => {
+    const buffers = create<WebSocketMessageData>(`${origin}/binary`, {
+      protocols: ['chat'],
+      binaryType: 'arraybuffer',
+    });
+    await until(() => {
+      expect(buffers.value()).toBe('protocol:chat');
+    });
+    const bytes = new Uint8Array(1024 * 1024).map((_, index) => index % 251);
+    buffers.send(bytes);
+    await until(() => {
+      expect(buffers.value()).toBeInstanceOf(ArrayBuffer);
+    });
+    expect(new Uint8Array(buffers.value() as ArrayBuffer)).toEqual(bytes);
+
+    const blobs = create(`${origin}/blob`);
+    await until(() => {
+      expect(blobs.status()).toBe('resolved');
+    });
+    blobs.send(new Uint8Array([1, 2, 3]));
+    await until(() => {
+      expect(blobs.value()).toBeInstanceOf(Blob);
+    });
+    expect(await (blobs.value() as Blob).bytes()).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('closes the socket with 1000 and connects again when the URL changes, and for no URL', async () => {
+    const room = signal<string | undefined>('general');
+    const chat = create(() => {
+      const name = room();
+      return name ? `${origin}/rooms/${name}` : undefined;
+    });
+    await until(() => {
+      expect(chat.status()).toBe('resolved');
+    });
+    room.set('random');
+    await until(() => {
+      expect(opened).toHaveLength(2);
+      expect(chat.readyState()).toBe(WebSocket.OPEN);
+    });
+    expect(socketAt(1).socket.url).toBe(`${origin}/rooms/random`);
+    const first = await socketAt(0).closed;
+    expect(first.code).toBe(1000);
+    expect(first.wasClean).toBe(true);
+    chat.send('still here');
+    await until(() => {
+      expect(chat.value()).toBe('still here');
+    });
+
+    room.set(undefined);
+    await until(() => {
+      expect(chat.status()).toBe('idle');
+    });
+    expect(chat.readyState()).toBe(WebSocket.CLOSED);
+    expect((await socketAt(1).closed).code).toBe(1000);
+  });
+
+  it('closes the socket with 1000 when it is destroyed', async () => {
+    const chat = create(`${origin}/chat`);
+    await until(() => {
+      expect(chat.status()).toBe('resolved');
+    });
+    chat.destroy();
+    const closed = await socketAt(0).closed;
+    expect(closed.code).toBe(1000);
+    expect(closed.wasClean).toBe(true);
+  });
+
+  it('keeps its value when the server closes it with the handshake', async () => {
+    const chat = create(`${origin}/chat`);
+    await until(() => {
+      expect(chat.status()).toBe('resolved');
+    });
+    chat.send('last');
+    await until(() => {
+      expect(chat.value()).toBe('last');
+    });
+    chat.send('close 4001 bye');
+    await until(() => {
+      expect(chat.readyState()).toBe(WebSocket.CLOSED);
+    });
+    expect(chat.status()).toBe('resolved');
+    expect(chat.value()).toBe('last');
+    expect((await socketAt(0).closed).code).toBe(4001);
+  });
+
+  it('is an error with code 1006 when the handshake is refused', async () => {
+    const refused = create(`${origin}/refuse`);
+    await until(() => {
+      expect(refused.status()).toBe('error');
+    });
+    expect(refused.error()).toBeInstanceOf(WebSocketResourceError);
+    expect(refused.error()).toMatchObject({ code: 1006 });
+  });
+
+  it('is an error with code 1006 when the connection drops', async () => {
+    const chat = create(`${origin}/chat`);
+    await until(() => {
+      expect(chat.status()).toBe('resolved');
+    });
+    chat.send('drop');
+    await until(() => {
+      expect(chat.status()).toBe('error');
+    });
+    expect(chat.error()).toBeInstanceOf(WebSocketResourceError);
+    expect(chat.error()).toMatchObject({ code: 1006 });
+  });
+});

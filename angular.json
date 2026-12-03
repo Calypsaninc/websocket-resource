@@ -1,0 +1,48 @@
+{
+  "$schema": "./node_modules/@angular/cli/lib/config/schema.json",
+  "version": 1,
+  "cli": {
+    "packageManager": "npm"
+  },
+  "newProjectRoot": "projects",
+  "projects": {
+    "websocket-resource": {
+      "projectType": "library",
+      "root": "projects/websocket-resource",
+      "sourceRoot": "projects/websocket-resource/src",
+      "architect": {
+        "build": {
+          "builder": "@angular/build:library",
+          "options": {
+            "tsConfig": "projects/websocket-resource/tsconfig.lib.json",
+            "assets": ["README.md", "LICENSE"]
+          },
+          "configurations": {
+            "production": {},
+            "development": {
+              "compilationMode": "full",
+              "declarationMap": true
+            }
+          },
+          "defaultConfiguration": "production"
+        },
+        "test": {
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "tsConfig": "projects/websocket-resource/tsconfig.spec.json",
+            "exclude": ["**/*.browser.spec.ts"]
+          }
+        },
+        "test-browser": {
+          "builder": "@angular/build:unit-test",
+          "options": {
+            "tsConfig": "projects/websocket-resource/tsconfig.spec.json",
+            "include": ["**/*.browser.spec.ts"],
+            "browsers": ["chromiumHeadless"],
+            "runnerConfig": "projects/websocket-resource/vitest.browser.config.mts"
+          }
+        }
+      }
+    }
+  }
+}

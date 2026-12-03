@@ -1,0 +1,15 @@
+# Build output
+/dist
+/out-tsc
+/.angular/cache
+/coverage
+
+# Dependencies
+/node_modules
+npm-debug.log*
+
+# Editors and systems
+.idea/
+.vscode/
+.DS_Store
+__screenshots__/
