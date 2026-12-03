@@ -106,7 +106,7 @@ Then the code is the same as on the web. A probe app made with `ns create --ng` 
 
 Where the polyfill differs from a browser's `WebSocket`:
 
-- **A failed connection has no close code.** When a socket can't connect, as when the server refuses the handshake, the polyfill's `close` event has no `code` or `reason`, so `error()` is a `WebSocketResourceError` whose `code` and `reason` are `undefined`, not 1006 and `''`. A dropped connection is the same on Android, and on iOS closes with 1001 and the reason `Stream end encountered`. `status()`, `reconnecting()` and the default `reconnect.when` work as in a browser, since none of these closes is a clean 1000; a `when` of your own should not count on 1006.
+- **A failed connection has no close code.** When a socket can't connect, as when the server refuses the handshake, the polyfill's `close` event has no `code` or `reason`. The resource fills them in as a browser would, so `error()` is a `WebSocketResourceError` with 1006 and `''`. A dropped connection is the same on Android, and on iOS closes with 1001 and the reason `Stream end encountered`. `reconnect.when` gets the polyfill's own event, so a `when` of your own should not count on its `code`.
 - **Binary is always an `ArrayBuffer`.** The polyfill's source has no `Blob`: binary messages arrive as an `ArrayBuffer` whether `binaryType` is `'blob'` or `'arraybuffer'`, and its `send()` throws for a `Blob`. Use `binaryType: 'arraybuffer'`, which is also the polyfill's default.
 - **On Android, send a whole buffer.** `send()` with a view onto part of a buffer, such as `bytes.subarray(2, 4)`, throws on Android. Send an `ArrayBuffer`, or a view of a whole one (`bytes.slice(2, 4)` copies). iOS sends the view's bytes.
 

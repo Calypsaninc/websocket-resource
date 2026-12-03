@@ -839,6 +839,19 @@ describe('webSocketResource', () => {
     expect(FakeSocket.sockets).toHaveLength(2);
   });
 
+  it('makes a close without a code or reason, as some polyfills send, a 1006 error', async () => {
+    const feed = create('wss://example.com/feed');
+    await settle();
+    const socket = latest();
+    socket.readyState = 3;
+    socket.onclose?.({ wasClean: false } as unknown as FakeCloseEvent);
+    await settle();
+    expect(feed.status()).toBe('error');
+    const error = feed.error();
+    expect(error).toBeInstanceOf(WebSocketResourceError);
+    expect(error).toMatchObject({ code: 1006, reason: '' });
+  });
+
   it('throws outside an injection context without an injector', () => {
     expect(() => webSocketResource('wss://example.com/chat')).toThrow(/injection context/);
   });

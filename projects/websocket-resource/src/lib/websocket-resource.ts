@@ -221,6 +221,26 @@ const reconnectUnlessDone = (close: CloseEvent): boolean =>
 const CLOSED = 3;
 
 /**
+ * Makes the error for a close that ends the resource's socket.
+ *
+ * @remarks
+ * Some `WebSocket` polyfills, such as NativeScript's, leave the code and
+ * reason out of the close event of a connection that failed, where a
+ * browser gives 1006 and `''`; the error has those then, so its `code` is
+ * always a number.
+ *
+ * @param close - The close event.
+ * @param close.code - Its close code, when it has one.
+ * @param close.reason - Its close reason, when it has one.
+ * @returns The error.
+ */
+const closeError = (close: {
+  readonly code?: number;
+  readonly reason?: string;
+}): WebSocketResourceError =>
+  new WebSocketResourceError(close.code ?? ABNORMAL_CLOSURE, close.reason ?? '');
+
+/**
  * Turns what a `parse` threw into the resource's error.
  *
  * @param thrown - What was thrown.
@@ -437,7 +457,7 @@ export function webSocketResource<T>(
           if (!open) resolve(value);
           return;
         }
-        const error = new WebSocketResourceError(event.code, event.reason);
+        const error = closeError(event);
         if (open) value.set({ error });
         else reject(error);
       };

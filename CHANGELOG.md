@@ -2,9 +2,10 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.2.1
 
-- Docs: the README presents every platform alike. A new Platforms section says, for the browser, Ionic and Capacitor, NativeScript, AngularLynx, server-side rendering and tests, what each needs and how it was checked. NativeScript needs a `WebSocket` polyfill, `@valor/nativescript-websockets`; with it, the package was run on the iOS Simulator and an Android phone, and the section lists where the polyfill differs from a browser's `WebSocket` (a failed connection has no close code, binary is always an `ArrayBuffer`, and Android can't send part of a buffer). Server-side rendering opens a socket on Node 22 and later, and the section shows how to leave the resource `idle` on the server instead. The package's description and keywords name the platforms too. Its behaviour is unchanged.
+- A close event without a `code` or `reason`, as some `WebSocket` polyfills send for a connection that failed (NativeScript's among them), is now a `WebSocketResourceError` with 1006 and `''`, as a browser gives, so `error().code` is always a number.
+- Docs: the README presents every platform alike. A new Platforms section says, for the browser, Ionic and Capacitor, NativeScript, AngularLynx, server-side rendering and tests, what each needs and how it was checked. NativeScript needs a `WebSocket` polyfill, `@valor/nativescript-websockets`; with it, the package was run on the iOS Simulator and an Android phone, and the section lists where the polyfill differs from a browser's `WebSocket` (a failed connection's close has no code, which the resource now fills in, binary is always an `ArrayBuffer`, and Android can't send part of a buffer). Server-side rendering opens a socket on Node 22 and later, and the section shows how to leave the resource `idle` on the server instead. The package's description and keywords name the platforms too. Its behaviour is unchanged.
 
 ## 0.2.0
 
