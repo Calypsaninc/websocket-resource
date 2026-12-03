@@ -2,6 +2,13 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
+## 0.3.0
+
+- **Breaking:** A clean close with any code other than `1000` (such as `1001` Going Away or `1008` Policy Violation) now puts the resource into its `error` state with a `WebSocketResourceError` (and resets `socket`/`protocol()`), rather than leaving it `resolved`. Normal `1000` closures keep the last value.
+- `protocol()`: a readonly signal exposing the subprotocol negotiated by the server (`socket.protocol`), or `''` when none is negotiated or no socket is open.
+- Socket & reconnect lifecycle hardening: detaches socket handlers on abort, guards `binaryType` assignment failures with clean teardown, checks `Number.isFinite(delay) && delay >= 0` on `backoff()` returns (forwarding invalid delays to `ErrorHandler`), cancels pending retry timers cleanly on URL changes, `reload()`, `destroy()`, and injector teardown, and ensures `send()` throws `InvalidStateError` unless `readyState === OPEN`.
+- CI: pinned GitHub Actions (`actions/checkout`, `actions/setup-node`) to full commit SHAs in `.github/workflows/ci.yml` and `.github/workflows/publish.yml`.
+
 ## 0.2.1
 
 - A close event without a `code` or `reason`, as some `WebSocket` polyfills send for a connection that failed (NativeScript's among them), is now a `WebSocketResourceError` with 1006 and `''`, as a browser gives, so `error().code` is always a number.
