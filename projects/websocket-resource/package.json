@@ -1,12 +1,15 @@
 {
   "name": "@calypsan/websocket-resource",
   "version": "0.2.0",
-  "description": "A WebSocket as an Angular resource: signals, no RxJS, on the web and in AngularLynx apps",
+  "description": "A WebSocket as an Angular resource: signals, no RxJS, wherever Angular has a WebSocket",
   "keywords": [
     "angular",
     "signals",
     "resource",
     "websocket",
+    "ionic",
+    "capacitor",
+    "nativescript",
     "angular-lynx"
   ],
   "license": "MIT",

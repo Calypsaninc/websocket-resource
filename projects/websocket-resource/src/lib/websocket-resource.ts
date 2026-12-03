@@ -273,7 +273,8 @@ export function webSocketResource<T = WebSocketMessageData>(
  * that closes by itself is opened again after a backoff.
  *
  * It needs nothing but Angular and the global `WebSocket`, so it works
- * wherever that is: in a browser, in AngularLynx's apps, and in tests.
+ * wherever that is: in a browser or a WebView, in NativeScript with a
+ * `WebSocket` polyfill, in AngularLynx's apps, on a server, and in tests.
  *
  * @example
  * ```ts

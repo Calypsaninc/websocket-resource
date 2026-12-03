@@ -6,7 +6,7 @@ A WebSocket as an Angular [resource](https://angular.dev/guide/signals/resource)
 - **A reactive URL.** Pass a function of signals and it reconnects when the URL changes, closing the old socket first.
 - **Tied to its injector.** Destroying the component, the injector or the resource itself closes the socket.
 - **Every message, and reconnecting, when you want them.** `onMessage` sees each message as it arrives, `onOpen` each open, and `reconnect` opens the socket again after a backoff when it drops.
-- **The same everywhere.** It runs wherever `WebSocket` does: in the browser, in [AngularLynx](https://github.com/Blotch-Smart-Frames/AngularLynx) apps on iOS and Android, and in tests.
+- **Wherever Angular has a `WebSocket`.** It needs the standard `WebSocket` and nothing else, so the same code runs in the browser, in Ionic and Capacitor apps, in NativeScript apps (with a `WebSocket` polyfill), in AngularLynx apps, under server-side rendering and in tests. [Platforms](#platforms) says what each needs and how it was checked.
 
 ## Install
 
@@ -16,7 +16,7 @@ npm install @calypsan/websocket-resource
 
 It needs Angular 20 or later (`@angular/core` `^20.0.0 || ^21.0.0 || ^22.0.0`), whose `resource()` has the `params` and `stream` options it's built on.
 
-## Use it on the web
+## Use it
 
 ```ts
 import { Component, signal } from '@angular/core';
@@ -63,28 +63,81 @@ export class Chat {
 
 Setting `room` closes the socket with code 1000 and opens one to the new room. Returning `undefined` from the URL function closes the socket and leaves the resource `idle`, which is how to connect only once something is known, such as the signed-in user.
 
-## Use it in AngularLynx
+## Platforms
 
-The code is the same. AngularLynx gives Lynx's main thread a standard `WebSocket` in the apps `ng build --platform` makes, over a native module of its iOS and Android shells, and its build keeps that module in an app when one of the app's modules names `WebSocket`. This package's module does, so importing `webSocketResource` is enough:
+The package touches nothing but Angular and the global `WebSocket`, so a platform needs only a `WebSocket` that behaves as the standard one does.
+
+| Platform              | What it needs                                                          | How it was checked                                                                                                                         |
+| --------------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Browsers              | Nothing                                                                | The browser tests, against a real WebSocket server: in Chromium on every push, and in WebKit locally                                       |
+| Ionic and Capacitor   | Nothing: the app runs in a WebView, whose `WebSocket` is the browser's | Not run in a Capacitor app; the browser tests pass in Chromium and WebKit, the engines behind Android's and iOS's WebViews                 |
+| NativeScript          | A `WebSocket` polyfill: `@valor/nativescript-websockets`               | A probe app on the iOS Simulator and an Android phone, against a real WebSocket server; see [NativeScript](#nativescript) for what differs |
+| AngularLynx           | Nothing: its apps have a `WebSocket`                                   | Not run from this repository; AngularLynx's documentation says where its `WebSocket` differs                                               |
+| Server-side rendering | Nothing, though a socket is usually unwanted there                     | Rendered with `@angular/platform-server` on Node 24; see [Server-side rendering](#server-side-rendering)                                   |
+| Tests                 | A fake `WebSocket`, or a real server                                   | This package's own tests do both                                                                                                           |
+
+### Browsers
+
+Any browser Angular supports has the `WebSocket` this package is built on. Nothing to set up.
+
+### Ionic and Capacitor
+
+An Ionic or Capacitor app is a web app in the platform's WebView (WKWebView on iOS, the Android System WebView on Android), and its `WebSocket` is the browser engine's own, so the package works as it does in a browser, with nothing to install.
+
+The browser tests pass in Chromium and in WebKit (Playwright's builds), the engines behind those WebViews. They haven't been run inside a Capacitor app on a device.
+
+### NativeScript
+
+NativeScript (checked with `@nativescript/core` 9.1 and `@nativescript/angular` 22) has no global `WebSocket` of its own. [`@valor/nativescript-websockets`](https://github.com/valor-software/nativescript-plugins/tree/main/packages/nativescript-websockets) adds one, over SocketRocket on iOS and OkHttp on Android. Install it beside this package:
+
+```bash
+npm install @calypsan/websocket-resource @valor/nativescript-websockets
+```
+
+and import it in `src/polyfills.ts`, after NativeScript's own polyfills and before anything that opens a socket (and before `zone.js`, in an app that still uses it):
 
 ```ts
-import { Component } from '@angular/core';
-import { LYNX_ELEMENTS } from '@blotch/angular-lynx';
+import '@nativescript/core/globals';
+import '@nativescript/angular/polyfills';
+import '@valor/nativescript-websockets';
+```
+
+Then the code is the same as on the web. A probe app made with `ns create --ng` (NativeScript 9.1, Angular 22, the polyfill's 2.0.4) ran against a real WebSocket server on the iOS 27 Simulator and on an Android 17 phone. On both, it opened; echoed text through `parse` and binary with `binaryType: 'arraybuffer'`; gave `onMessage` a burst of 50 messages in order; after the server dropped the connection, went to `reconnecting()`, called `onOpen` again, came back to `reconnecting()` `false` and sent on the new socket; passed the server's close codes and reasons (4001, 1000 and 1011) to `reconnect.when`; and threw an `InvalidStateError` from `send()` without a socket.
+
+Where the polyfill differs from a browser's `WebSocket`:
+
+- **A failed connection has no close code.** When a socket can't connect, as when the server refuses the handshake, the polyfill's `close` event has no `code` or `reason`, so `error()` is a `WebSocketResourceError` whose `code` and `reason` are `undefined`, not 1006 and `''`. A dropped connection is the same on Android, and on iOS closes with 1001 and the reason `Stream end encountered`. `status()`, `reconnecting()` and the default `reconnect.when` work as in a browser, since none of these closes is a clean 1000; a `when` of your own should not count on 1006.
+- **Binary is always an `ArrayBuffer`.** The polyfill's source has no `Blob`: binary messages arrive as an `ArrayBuffer` whether `binaryType` is `'blob'` or `'arraybuffer'`, and its `send()` throws for a `Blob`. Use `binaryType: 'arraybuffer'`, which is also the polyfill's default.
+- **On Android, send a whole buffer.** `send()` with a view onto part of a buffer, such as `bytes.subarray(2, 4)`, throws on Android. Send an `ArrayBuffer`, or a view of a whole one (`bytes.slice(2, 4)` copies). iOS sends the view's bytes.
+
+### AngularLynx
+
+[AngularLynx](https://github.com/Blotch-Smart-Frames/AngularLynx) gives the main thread of the apps `ng build --platform` makes a standard `WebSocket`, over a native module of its iOS and Android shells. Its build keeps that module in an app when one of the app's modules names `WebSocket`, which this package's does, so importing `webSocketResource` is enough, and the code is the same as on the web. Where its `WebSocket` differs from a browser's is in AngularLynx's own documentation.
+
+### Server-side rendering
+
+On the server, the resource opens a socket if the URL gives one and Node has a global `WebSocket` (Node 22 and later; Angular 22 needs Node 22 or later anyway). The render then waits for the socket to open, or to fail, and closes it, with 1000, when the render ends: the HTML shows the resource `resolved`, with `defaultValue`. On Node 20, which Angular 20 and 21 also run on, there's no global `WebSocket`, and the resource is in its `error` state with a `ReferenceError`.
+
+A socket on the server is rarely what a page wants. Return `undefined` from the URL on the server, and the resource stays `idle` there and connects in the browser:
+
+```ts
+import { isPlatformBrowser } from '@angular/common';
+import { inject, Injectable, PLATFORM_ID } from '@angular/core';
 import { webSocketResource } from '@calypsan/websocket-resource';
 
-@Component({
-  selector: 'app-prices',
-  schemas: [LYNX_ELEMENTS],
-  template: `<text>{{ prices.value() || '…' }}</text>`,
-})
-export class Prices {
-  readonly prices = webSocketResource<string>('wss://prices.example.com/feed', {
-    defaultValue: '',
-  });
+@Injectable({ providedIn: 'root' })
+export class Feed {
+  private readonly browser = isPlatformBrowser(inject(PLATFORM_ID));
+
+  readonly feed = webSocketResource(() => (this.browser ? 'wss://example.com/feed' : undefined));
 }
 ```
 
-Where AngularLynx's `WebSocket` differs from a browser's is in AngularLynx's own documentation.
+All three cases (a socket on the server, no `WebSocket`, and `idle` on the server) were rendered with `@angular/platform-server` 22 on Node 24, with the global `WebSocket` deleted for the second.
+
+### Tests
+
+In a unit test, stub the global with a fake (`vi.stubGlobal('WebSocket', FakeSocket)` in Vitest) and drive its events, as this package's own unit tests do; or run the test in a browser against a real server, as its browser tests do ([`testing/echo-server.ts`](https://github.com/Calypsaninc/websocket-resource/blob/main/projects/websocket-resource/testing/echo-server.ts) is one, in a few lines of `ws`).
 
 ## API
 
