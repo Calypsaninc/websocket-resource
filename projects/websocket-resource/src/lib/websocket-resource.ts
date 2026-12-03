@@ -38,15 +38,34 @@ export interface WebSocketResourceOptions<T> {
    */
   readonly parse?: (data: WebSocketMessageData) => T;
   /**
-   * Called with every message, in the order they arrive, once `parse` has
-   * read it, and before it becomes the resource's value. `value()` is a
-   * signal, so readers see only the latest of several messages that arrive
-   * close together; a consumer that must see each one, such as a store that
-   * applies events in sequence, takes them here. It isn't called for a
-   * message `parse` threw on. What it throws goes to Angular's
-   * `ErrorHandler`, and the socket and the resource carry on.
+   * Called with every message's raw data, once for each, in the order they
+   * arrive, as each arrives: before `parse`, and before the resource's value
+   * changes. `value()` is a signal, so readers see only the latest of
+   * several messages that arrive close together; a consumer that must see
+   * each one, such as a store that applies events in sequence, reads them
+   * here. It's called whether or not `parse` then throws, so a message it
+   * reads itself never puts the resource in its `error` state. What it
+   * throws goes to Angular's `ErrorHandler`, and the socket and the resource
+   * carry on.
    */
-  readonly onMessage?: (message: NoInfer<T>, event: MessageEvent<WebSocketMessageData>) => void;
+  readonly onMessage?: (
+    data: WebSocketMessageData,
+    event: MessageEvent<WebSocketMessageData>,
+  ) => void;
+  /**
+   * Called each time a socket opens: the first, and each after `reload()`,
+   * a new URL or a reconnect, once `readyState()` is `OPEN` and before the
+   * status is `resolved`. It's the place to catch up on what a reconnect
+   * missed. Unlike an `effect()` that reads `readyState()`, it's never
+   * coalesced, so a socket that closes and opens again between two change
+   * detections is seen. What it throws goes to Angular's `ErrorHandler`.
+   */
+  readonly onOpen?: (event: Event) => void;
+  /**
+   * Connects again, after a delay, when the socket closes without the app
+   * closing it. Off without it; `{}` turns it on with the defaults.
+   */
+  readonly reconnect?: WebSocketReconnectOptions;
   /** The value before the first message arrives. */
   readonly defaultValue?: NoInfer<T>;
   /**
@@ -54,6 +73,25 @@ export interface WebSocketResourceOptions<T> {
    * an injection context.
    */
   readonly injector?: Injector;
+}
+
+/**
+ * When {@link webSocketResource} connects again after a socket closes that
+ * the app didn't close: not for a new URL, `reload()` or `destroy()`.
+ */
+export interface WebSocketReconnectOptions {
+  /**
+   * How long to wait, in milliseconds, before the `attempt`th try since the
+   * last socket that opened, counting from 1; `undefined` gives up, and
+   * leaves the resource as it would be without `reconnect`. By default
+   * {@link exponentialBackoff}: from about a second, doubling to about 30.
+   */
+  readonly backoff?: (attempt: number) => number | undefined;
+  /**
+   * Whether to connect again after `close`. By default, after any close but
+   * a clean one with code 1000, which is a server saying it's done.
+   */
+  readonly when?: (close: CloseEvent) => boolean;
 }
 
 /**
@@ -83,7 +121,7 @@ export type WebSocketResourceRef<T> = ResourceRef<T> & {
 /**
  * Why a socket's resource is in its `error` state: it failed, or it closed
  * without the closing handshake (`code` 1006), as when the network drops or
- * the server goes away.
+ * the server goes away, or, while a `reconnect` waits, it closed at all.
  */
 export class WebSocketResourceError extends Error {
   /**
@@ -107,6 +145,65 @@ const ABNORMAL_CLOSURE = 1006;
 
 /** The close code for a socket closed on purpose, as for a new URL. */
 const NORMAL_CLOSURE = 1000;
+
+/** The longest delay before a first reconnect, by default, in milliseconds. */
+const DEFAULT_INITIAL_DELAY = 1000;
+
+/** The longest delay before any reconnect, by default, in milliseconds. */
+const DEFAULT_MAX_DELAY = 30_000;
+
+/** What {@link exponentialBackoff} takes. */
+export interface ExponentialBackoffOptions {
+  /** The longest delay before the first attempt, in milliseconds: 1000 by default. */
+  readonly initial?: number;
+  /** The longest delay before any attempt, in milliseconds: 30 000 by default. */
+  readonly max?: number;
+}
+
+/**
+ * Makes a `backoff` for {@link WebSocketReconnectOptions} that doubles from
+ * `initial` to `max`, with jitter so that clients a server dropped together
+ * don't all come back together: the delay before the `attempt`th try is
+ * between half and all of `min(initial * 2 ** (attempt - 1), max)`. It
+ * never gives up.
+ *
+ * @example
+ * ```ts
+ * reconnect: { backoff: exponentialBackoff({ initial: 500, max: 10_000 }) }
+ * ```
+ *
+ * @param options - The first delay and the longest, in milliseconds.
+ * @returns The backoff.
+ * @throws A `RangeError` when `initial` isn't a positive, finite number, or
+ *   `max` is less than `initial` or isn't finite.
+ */
+export function exponentialBackoff(
+  options: ExponentialBackoffOptions = {},
+): (attempt: number) => number {
+  const { initial = DEFAULT_INITIAL_DELAY, max = DEFAULT_MAX_DELAY } = options;
+  if (!Number.isFinite(initial) || initial <= 0) {
+    throw new RangeError(
+      `initial must be a positive number of milliseconds, not ${String(initial)}.`,
+    );
+  }
+  if (!Number.isFinite(max) || max < initial) {
+    throw new RangeError(`max must be a finite number no less than initial, not ${String(max)}.`);
+  }
+  return (attempt) => {
+    const ceiling = Math.min(max, initial * 2 ** (Math.max(attempt, 1) - 1));
+    return ceiling / 2 + Math.random() * (ceiling / 2);
+  };
+}
+
+/**
+ * Whether to connect again after a close, by default: after any but a clean
+ * one with code 1000.
+ *
+ * @param close - The close.
+ * @returns Whether to.
+ */
+const reconnectUnlessDone = (close: CloseEvent): boolean =>
+  !(close.wasClean && close.code === NORMAL_CLOSURE);
 
 /** `WebSocket.CLOSED`, written out so the module needs no `WebSocket` to load. */
 const CLOSED = 3;
@@ -160,7 +257,8 @@ export function webSocketResource<T = WebSocketMessageData>(
  * returning `undefined` closes it and leaves the resource `idle`. `reload()`
  * connects again to the same URL. Destroying the resource, or the injector
  * it was made in (a component's, when it's made in a field or a
- * constructor), closes the socket with 1000.
+ * constructor), closes the socket with 1000. With `reconnect`, a socket
+ * that closes by itself is opened again after a backoff.
  *
  * It needs nothing but Angular and the global `WebSocket`, so it works
  * wherever that is: in a browser, in AngularLynx's apps, and in tests.
@@ -180,7 +278,8 @@ export function webSocketResource<T = WebSocketMessageData>(
  *
  * @param url - The socket's URL, or a function of signals that returns it,
  *   or `undefined` for no socket.
- * @param options - Its subprotocols, how to read a message, and the rest.
+ * @param options - Its subprotocols, how to read a message, when to
+ *   reconnect, and the rest.
  * @returns The resource.
  * @throws The error `resource()` throws when it's called outside an
  *   injection context without an `injector`.
@@ -189,12 +288,37 @@ export function webSocketResource<T>(
   url: WebSocketResourceUrl,
   options: WebSocketResourceOptions<T> = {},
 ): WebSocketResourceRef<T | undefined> {
-  const { parse, onMessage, defaultValue, protocols, binaryType, injector } = options;
+  const { parse, onMessage, onOpen, reconnect, defaultValue, protocols, binaryType, injector } =
+    options;
+  const backoff = reconnect?.backoff ?? exponentialBackoff();
+  const when = reconnect?.when ?? reconnectUnlessDone;
   const readyState = signal(CLOSED);
   let socket: WebSocket | undefined;
-  // Set once the resource exists, so the injection-context check is
-  // resource()'s own; no socket opens before then.
-  let errorHandler: ErrorHandler | undefined;
+  // The tries since a socket last opened, and the one waiting, if any.
+  let attempt = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Calls one of the caller's callbacks, giving what it throws to Angular's
+   * `ErrorHandler`.
+   *
+   * @param callback - The callback.
+   * @returns What it returned, or `undefined` when it threw.
+   */
+  const guarded = <R>(callback: () => R): R | undefined => {
+    try {
+      return callback();
+    } catch (thrown) {
+      errorHandler.handleError(thrown);
+      return undefined;
+    }
+  };
+
+  /** Cancels the reconnect that's waiting, if one is. */
+  const cancelRetry = (): void => {
+    clearTimeout(retry);
+    retry = undefined;
+  };
 
   /**
    * Reads a message's data as the resource's value: `parse`'s result, or,
@@ -234,31 +358,59 @@ export function webSocketResource<T>(
       };
       sync();
 
-      opened.onopen = () => {
+      /**
+       * Waits to connect again after `close`, when `reconnect` says to.
+       *
+       * @param close - The close the app didn't cause.
+       * @returns Whether a reconnect is waiting.
+       */
+      const retryAfter = (close: CloseEvent): boolean => {
+        if (!reconnect || !guarded(() => when(close))) return false;
+        attempt += 1;
+        const delay = guarded(() => backoff(attempt));
+        if (delay === undefined) {
+          // Giving up: a reload() starts counting again.
+          attempt = 0;
+          return false;
+        }
+        cancelRetry();
+        retry = setTimeout(() => {
+          retry = undefined;
+          ref.reload();
+        }, delay);
+        return true;
+      };
+
+      opened.onopen = (event: Event) => {
         open = true;
+        attempt = 0;
         sync();
+        if (onOpen) {
+          guarded(() => {
+            onOpen(event);
+          });
+        }
         resolve(value);
       };
       opened.onmessage = (event: MessageEvent<WebSocketMessageData>) => {
-        let message: T;
+        if (onMessage) {
+          guarded(() => {
+            onMessage(event.data, event);
+          });
+        }
         try {
-          message = read(event.data);
+          value.set({ value: read(event.data) });
         } catch (thrown) {
           value.set({ error: asError(thrown) });
-          return;
         }
-        if (onMessage) {
-          try {
-            onMessage(message, event);
-          } catch (thrown) {
-            errorHandler?.handleError(thrown);
-          }
-        }
-        value.set({ value: message });
       };
       opened.onclose = (event: CloseEvent) => {
         sync();
-        if (event.wasClean && event.code !== ABNORMAL_CLOSURE) {
+        // A socket the resource closed itself is no longer its concern.
+        if (abortSignal.aborted) return;
+        // While a reconnect waits, the resource is in its error state.
+        const retrying = retryAfter(event);
+        if (!retrying && event.wasClean && event.code !== ABNORMAL_CLOSURE) {
           // A socket the server closed keeps its last value.
           if (!open) resolve(value);
           return;
@@ -268,8 +420,10 @@ export function webSocketResource<T>(
         else reject(error);
       };
       // A new URL, reload() or destroy() closes this socket, before the
-      // next one, if any, is opened.
+      // next one, if any, is opened, and cancels a reconnect it was waiting
+      // for.
       abortSignal.addEventListener('abort', () => {
+        cancelRetry();
         socket = undefined;
         readyState.set(CLOSED);
         opened.close(NORMAL_CLOSURE);
@@ -282,7 +436,9 @@ export function webSocketResource<T>(
     ...(injector ? { injector } : {}),
     stream: ({ params, abortSignal }) => connect(params, abortSignal),
   });
-  if (onMessage) errorHandler = (injector ?? inject(Injector)).get(ErrorHandler);
+  // Read once the resource exists, so the injection-context check is
+  // resource()'s own; no socket opens, and no callback runs, before then.
+  const errorHandler = (injector ?? inject(Injector)).get(ErrorHandler);
 
   return Object.assign(ref, {
     readyState: readyState.asReadonly(),

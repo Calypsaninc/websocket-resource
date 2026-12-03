@@ -113,8 +113,8 @@ describe('webSocketResource in a browser', () => {
     const seen: number[] = [];
     const events = create<{ seq: number }>(`${origin}/events`, {
       parse: (data) => JSON.parse(data as string) as { seq: number },
-      onMessage: (message) => {
-        seen.push(message.seq);
+      onMessage: (data) => {
+        seen.push((JSON.parse(data as string) as { seq: number }).seq);
       },
     });
     await until(() => {
@@ -234,5 +234,31 @@ describe('webSocketResource in a browser', () => {
     });
     expect(chat.error()).toBeInstanceOf(WebSocketResourceError);
     expect(chat.error()).toMatchObject({ code: 1006 });
+  });
+
+  it('reconnects after the server drops it, calls onOpen again, and works after', async () => {
+    let opens = 0;
+    const chat = create(`${origin}/chat`, {
+      onOpen: () => {
+        opens += 1;
+      },
+      reconnect: { backoff: () => 50 },
+    });
+    await until(() => {
+      expect(chat.status()).toBe('resolved');
+    });
+    expect(opens).toBe(1);
+    chat.send('drop');
+    await until(() => {
+      expect(opened).toHaveLength(2);
+      expect(chat.status()).toBe('resolved');
+    });
+    expect((await socketAt(0).closed).code).toBe(1006);
+    expect(opens).toBe(2);
+    expect(chat.readyState()).toBe(WebSocket.OPEN);
+    chat.send('back');
+    await until(() => {
+      expect(chat.value()).toBe('back');
+    });
   });
 });

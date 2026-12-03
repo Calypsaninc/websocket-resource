@@ -1,5 +1,6 @@
 import {
   createEnvironmentInjector,
+  effect,
   EnvironmentInjector,
   ErrorHandler,
   provideZonelessChangeDetection,
@@ -8,6 +9,7 @@ import {
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  exponentialBackoff,
   webSocketResource,
   WebSocketResourceError,
   type WebSocketResourceOptions,
@@ -28,7 +30,7 @@ class FakeSocket {
   binaryType: BinaryType = 'blob';
   readonly sent: unknown[] = [];
   closedWith: number | undefined;
-  onopen: (() => void) | null = null;
+  onopen: ((event: { type: string }) => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onclose: ((event: FakeCloseEvent) => void) | null = null;
 
@@ -69,7 +71,7 @@ class FakeSocket {
   /** Opens the socket. */
   open(): void {
     this.readyState = 1;
-    this.onopen?.();
+    this.onopen?.({ type: 'open' });
   }
 
   /**
@@ -97,13 +99,41 @@ class FakeSocket {
 /**
  * Runs the resource's effects and the promises its stream settles: a
  * resource still loading keeps the app from being stable, so this doesn't
- * wait for that.
+ * wait for that. Under fake timers, it moves them on by nothing.
  */
 const settle = async (): Promise<void> => {
   for (let round = 0; round < 5; round++) {
     TestBed.tick();
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+    else await new Promise((resolve) => setTimeout(resolve, 0));
   }
+};
+
+/**
+ * Moves fake timers on by `ms`, then settles.
+ *
+ * @param ms - How far, in milliseconds.
+ */
+const wait = async (ms: number): Promise<void> => {
+  await vi.advanceTimersByTimeAsync(ms);
+  await settle();
+};
+
+/**
+ * Gives what Angular's `ErrorHandler` is handed to the returned list.
+ *
+ * @returns The list.
+ */
+const handleErrors = (): unknown[] => {
+  const handled: unknown[] = [];
+  TestBed.overrideProvider(ErrorHandler, {
+    useValue: {
+      handleError: (error: unknown) => {
+        handled.push(error);
+      },
+    },
+  });
+  return handled;
 };
 
 /**
@@ -137,6 +167,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -313,60 +345,371 @@ describe('webSocketResource', () => {
     expect(chat.value()).toBe(7);
   });
 
-  it('gives onMessage every message in order, though value() has only the latest', async () => {
-    const seen: number[] = [];
+  it('gives onMessage the raw data of every message in order, before value() and parse', async () => {
+    const seen: { data: unknown; value: unknown; event: unknown }[] = [];
     const events = create<{ seq: number }>('wss://example.com/events', {
-      parse: (data) => JSON.parse(data as string) as { seq: number },
-      onMessage: (message, event) => {
-        seen.push(message.seq);
-        expect(event.data).toBe(JSON.stringify(message));
-      },
-    });
-    await settle();
-    latest().open();
-    await settle();
-    for (const seq of [1, 2, 3]) latest().message(JSON.stringify({ seq }));
-    expect(seen).toEqual([1, 2, 3]);
-    await settle();
-    expect(events.value()).toEqual({ seq: 3 });
-  });
-
-  it('skips onMessage for a message parse threw on, and keeps the socket when onMessage throws', async () => {
-    const handled: unknown[] = [];
-    TestBed.overrideProvider(ErrorHandler, {
-      useValue: {
-        handleError: (error: unknown) => {
-          handled.push(error);
-        },
-      },
-    });
-    const seen: string[] = [];
-    const feed = create<string>('wss://example.com/feed', {
       parse: (data) => {
         if (data === 'bad') throw new Error('unreadable');
-        return data as string;
+        return JSON.parse(data as string) as { seq: number };
       },
-      onMessage: (message) => {
-        seen.push(message);
-        if (message === 'boom') throw new Error('the consumer failed');
+      onMessage: (data, event) => {
+        seen.push({ data, value: events.error() ? 'error' : events.value(), event: event.data });
       },
     });
     await settle();
     latest().open();
     await settle();
+    for (const data of ['{"seq":1}', '{"seq":2}', 'bad', '{"seq":3}']) latest().message(data);
+    expect(seen).toEqual([
+      { data: '{"seq":1}', value: undefined, event: '{"seq":1}' },
+      { data: '{"seq":2}', value: { seq: 1 }, event: '{"seq":2}' },
+      { data: 'bad', value: { seq: 2 }, event: 'bad' },
+      { data: '{"seq":3}', value: 'error', event: '{"seq":3}' },
+    ]);
+    await settle();
+    expect(events.value()).toEqual({ seq: 3 });
+
+    // Still called for a message parse throws on, which only parse's
+    // error reflects.
     latest().message('bad');
-    expect(seen).toEqual([]);
-    expect(feed.status()).toBe('error');
+    expect(seen.at(-1)?.data).toBe('bad');
+    await settle();
+    expect(events.status()).toBe('error');
+  });
+
+  it('gives what onMessage throws to the ErrorHandler, and leaves the socket and status as they were', async () => {
+    const handled = handleErrors();
+    const feed = create<string>('wss://example.com/feed', {
+      onMessage: (data) => {
+        if (data === 'boom') throw new Error('the consumer failed');
+      },
+    });
+    await settle();
+    latest().open();
+    await settle();
     latest().message('boom');
-    expect(seen).toEqual(['boom']);
     expect(handled).toEqual([new Error('the consumer failed')]);
     await settle();
     expect(feed.status()).toBe('resolved');
     expect(feed.value()).toBe('boom');
+    expect(feed.readyState()).toBe(1);
     expect(latest().closedWith).toBeUndefined();
+    latest().message('after');
+    await settle();
+    expect(feed.value()).toBe('after');
+  });
+
+  it('calls onOpen on each open: the first, reload(), a new URL and a reconnect', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handled = handleErrors();
+    const room = signal('general');
+    const states: { readyState: number; status: string }[] = [];
+    const opens: string[] = [];
+    const chat = create(() => `wss://example.com/rooms/${room()}`, {
+      onOpen: (event) => {
+        opens.push(`${event.type} ${latest().url}`);
+        states.push({ readyState: chat.readyState(), status: chat.status() });
+        if (opens.length === 1) throw new Error('the catch-up failed');
+      },
+      reconnect: { backoff: () => 10 },
+    });
+    await settle();
+    latest().open();
+    expect(states).toEqual([{ readyState: 1, status: 'loading' }]);
+    expect(handled).toEqual([new Error('the catch-up failed')]);
+    await settle();
+    expect(chat.status()).toBe('resolved');
+
+    chat.reload();
+    await settle();
+    latest().open();
+    room.set('random');
+    await settle();
+    latest().open();
+    expect(opens).toEqual([
+      'open wss://example.com/rooms/general',
+      'open wss://example.com/rooms/general',
+      'open wss://example.com/rooms/random',
+    ]);
+
+    // An effect that reads readyState() misses a socket that opens and
+    // drops between two change detections; onOpen doesn't.
+    const seenStates: number[] = [];
+    TestBed.runInInjectionContext(() =>
+      effect(() => {
+        seenStates.push(chat.readyState());
+      }),
+    );
+    await settle();
+    latest().end(1006, false);
+    await wait(10);
+    latest().open();
+    latest().end(1006, false);
+    expect(opens).toHaveLength(4);
+    await wait(10);
+    latest().open();
+    expect(opens).toHaveLength(5);
+    await settle();
+    expect(seenStates.filter((state) => state === 1)).toHaveLength(2);
+  });
+
+  it("doesn't reconnect without reconnect", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const chat = create('wss://example.com/chat');
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(60_000);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(chat.status()).toBe('error');
+  });
+
+  it('reconnects after backoff(attempt), counting failures before an open, and from 1 again after one', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    const chat = create<string>('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return attempt * 100;
+        },
+      },
+    });
+    await settle();
+    latest().open();
+    latest().message('before');
+    latest().end(1006, false, 'gone');
+    await settle();
+    expect(chat.status()).toBe('error');
+    expect(chat.error()).toEqual(new WebSocketResourceError(1006, 'gone'));
+    await wait(99);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    await wait(1);
+    expect(FakeSocket.sockets).toHaveLength(2);
+    expect(chat.status()).toBe('reloading');
+    expect(chat.isLoading()).toBe(true);
+
+    // A connection that fails before it opens counts too.
+    latest().end(1006, false);
+    await settle();
+    expect(chat.status()).toBe('error');
+    await wait(199);
+    expect(FakeSocket.sockets).toHaveLength(2);
+    await wait(1);
+    expect(FakeSocket.sockets).toHaveLength(3);
+    latest().end(1006, false);
+    await wait(300);
+    expect(FakeSocket.sockets).toHaveLength(4);
+    expect(attempts).toEqual([1, 2, 3]);
+
+    latest().open();
+    await settle();
+    expect(chat.status()).toBe('resolved');
+    latest().message('after');
+    await settle();
+    expect(chat.value()).toBe('after');
+    latest().end(1006, false);
+    await wait(100);
+    expect(attempts).toEqual([1, 2, 3, 1]);
+    expect(FakeSocket.sockets).toHaveLength(5);
+    // Never more than one socket open at a time.
+    expect(FakeSocket.sockets.filter((socket) => socket.readyState < 2)).toHaveLength(1);
+  });
+
+  it('reconnects as when says, by default after any close but a clean 1000', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const byDefault = create<string>('wss://example.com/a', { reconnect: { backoff: () => 10 } });
+    await settle();
+    latest().open();
+    latest().message('last');
+    latest().end(1000, true);
+    await wait(10);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(byDefault.status()).toBe('resolved');
+    expect(byDefault.value()).toBe('last');
+
+    const restarting = create<string>('wss://example.com/b', { reconnect: { backoff: () => 10 } });
+    await settle();
+    latest().open();
+    latest().end(1012, true, 'restarting');
+    await settle();
+    // A clean close the resource reconnects after is an error meanwhile.
+    expect(restarting.status()).toBe('error');
+    expect(restarting.error()).toEqual(new WebSocketResourceError(1012, 'restarting'));
+    await wait(10);
+    expect(latest().url).toBe('wss://example.com/b');
+    expect(FakeSocket.sockets).toHaveLength(3);
+
+    const closes: number[] = [];
+    const choosy = create('wss://example.com/c', {
+      reconnect: {
+        backoff: () => 10,
+        when: (close) => {
+          closes.push(close.code);
+          return close.code !== 4001;
+        },
+      },
+    });
+    await settle();
+    latest().open();
+    latest().end(4001, true);
+    await wait(10);
+    expect(closes).toEqual([4001]);
+    expect(FakeSocket.sockets).toHaveLength(4);
+    expect(choosy.status()).toBe('resolved');
+  });
+
+  it('gives up when backoff returns undefined, and counts again from 1 after', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    const chat = create('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return attempt < 3 ? 10 : undefined;
+        },
+      },
+    });
+    await settle();
+    for (let socket = 0; socket < 3; socket++) {
+      latest().end(1006, false);
+      await wait(10);
+    }
+    expect(FakeSocket.sockets).toHaveLength(3);
+    expect(attempts).toEqual([1, 2, 3]);
+    await wait(60_000);
+    expect(FakeSocket.sockets).toHaveLength(3);
+    expect(chat.status()).toBe('error');
+    expect(chat.error()).toEqual(new WebSocketResourceError(1006, ''));
+
+    chat.reload();
+    await settle();
+    latest().end(1006, false);
+    await wait(10);
+    expect(attempts).toEqual([1, 2, 3, 1]);
+    expect(FakeSocket.sockets).toHaveLength(5);
+  });
+
+  it('cancels a waiting reconnect for destroy(), its injector, reload() and a new URL', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const reconnect = { backoff: () => 100 };
+
+    const destroyed = create('wss://example.com/destroyed', { reconnect });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    destroyed.destroy();
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(1);
+
+    const injector = createEnvironmentInjector([], TestBed.inject(EnvironmentInjector));
+    // Angular's EnvironmentInjector implements Injector rather than extending it.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- It's the injector Angular gives for this.
+    webSocketResource('wss://example.com/injector', { injector, reconnect });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    injector.destroy();
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(2);
+
+    const reloaded = create('wss://example.com/reloaded', { reconnect });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    reloaded.reload();
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(4);
+    latest().open();
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(4);
+    expect(reloaded.status()).toBe('resolved');
+
+    const room = signal<string | undefined>('general');
+    const moved = create(
+      () => {
+        const name = room();
+        return name ? `wss://example.com/rooms/${name}` : undefined;
+      },
+      { reconnect },
+    );
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    room.set('random');
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(6);
+    latest().end(1006, false);
+    await settle();
+    room.set(undefined);
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(6);
+    expect(moved.status()).toBe('idle');
+  });
+
+  it('gives a when or backoff that throws to the ErrorHandler, and gives up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const handled = handleErrors();
+    const chat = create('wss://example.com/chat', {
+      reconnect: {
+        backoff: () => {
+          throw new Error('no backoff');
+        },
+      },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(60_000);
+    expect(handled).toEqual([new Error('no backoff')]);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(chat.status()).toBe('error');
+  });
+
+  it('uses exponentialBackoff() by default', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    create('wss://example.com/chat', { reconnect: {} });
+    await settle();
+    latest().end(1006, false);
+    await wait(499);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    await wait(1);
+    expect(FakeSocket.sockets).toHaveLength(2);
   });
 
   it('throws outside an injection context without an injector', () => {
     expect(() => webSocketResource('wss://example.com/chat')).toThrow(/injection context/);
+  });
+});
+
+describe('exponentialBackoff', () => {
+  it('doubles from initial to max, with between half and all of each as the delay', () => {
+    const random = vi.spyOn(Math, 'random');
+    const backoff = exponentialBackoff();
+    random.mockReturnValue(0);
+    expect([1, 2, 3, 4, 5, 6, 7, 100, 10_000].map(backoff)).toEqual([
+      500, 1000, 2000, 4000, 8000, 15_000, 15_000, 15_000, 15_000,
+    ]);
+    random.mockReturnValue(1 - Number.EPSILON);
+    for (const [attempt, ceiling] of [
+      [1, 1000],
+      [5, 16_000],
+      [6, 30_000],
+      [10_000, 30_000],
+    ] as const) {
+      expect(backoff(attempt)).toBeLessThan(ceiling);
+      expect(backoff(attempt)).toBeGreaterThan(ceiling * 0.99);
+    }
+
+    const tuned = exponentialBackoff({ initial: 200, max: 1000 });
+    random.mockReturnValue(0.5);
+    expect([0, 1, 2, 3, 4].map(tuned)).toEqual([150, 150, 300, 600, 750]);
+  });
+
+  it('refuses an initial that is not positive, and a max below it', () => {
+    expect(() => exponentialBackoff({ initial: 0 })).toThrow(RangeError);
+    expect(() => exponentialBackoff({ initial: Number.NaN })).toThrow(RangeError);
+    expect(() => exponentialBackoff({ initial: 2000, max: 1000 })).toThrow(RangeError);
+    expect(() => exponentialBackoff({ max: Number.POSITIVE_INFINITY })).toThrow(RangeError);
   });
 });

@@ -5,6 +5,7 @@ A WebSocket as an Angular [resource](https://angular.dev/guide/signals/resource)
 - **Signals, no RxJS.** It's built on Angular's `resource({ stream })` and the standard `WebSocket`, and depends on nothing else.
 - **A reactive URL.** Pass a function of signals and it reconnects when the URL changes, closing the old socket first.
 - **Tied to its injector.** Destroying the component, the injector or the resource itself closes the socket.
+- **Every message, and reconnecting, when you want them.** `onMessage` sees each message as it arrives, `onOpen` each open, and `reconnect` opens the socket again after a backoff when it drops.
 - **The same everywhere.** It runs wherever `WebSocket` does: in the browser, in [AngularLynx](https://github.com/Blotch-Smart-Frames/AngularLynx) apps on iOS and Android, and in tests.
 
 ## Install
@@ -91,46 +92,116 @@ Where AngularLynx's `WebSocket` differs from a browser's is in AngularLynx's own
 function webSocketResource<T = WebSocketMessageData>(
   url: string | URL | (() => string | URL | undefined),
   options?: {
-    parse?: (data: string | ArrayBuffer | Blob) => T;
-    onMessage?: (message: T, event: MessageEvent) => void;
+    parse?: (data: WebSocketMessageData) => T;
+    onMessage?: (data: WebSocketMessageData, event: MessageEvent) => void;
+    onOpen?: (event: Event) => void;
+    reconnect?: {
+      backoff?: (attempt: number) => number | undefined; // default: exponentialBackoff()
+      when?: (close: CloseEvent) => boolean; // default: any close but a clean 1000
+    };
     protocols?: string | string[];
     binaryType?: 'blob' | 'arraybuffer';
     defaultValue?: T;
     injector?: Injector;
   },
 ): WebSocketResourceRef<T | undefined>; // WebSocketResourceRef<T> with a defaultValue
+
+function exponentialBackoff(options?: {
+  initial?: number; // 1000 ms
+  max?: number; // 30 000 ms
+}): (attempt: number) => number;
+
+type WebSocketMessageData = string | ArrayBuffer | Blob;
 ```
+
+| Option         | What it does                                                                                                                                                            |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `parse`        | Turns a message's data into the value, such as `JSON.parse`. One that throws puts the resource in its `error` state until the next message.                             |
+| `onMessage`    | Called with every message's raw data, in order, as each arrives: before `parse` and before `value()` changes, and whether or not `parse` then throws.                   |
+| `onOpen`       | Called each time a socket opens: the first time, and after `reload()`, a new URL or a reconnect. Called once `readyState()` is `OPEN`, before `status()` is `resolved`. |
+| `reconnect`    | Opens the socket again, after `backoff(attempt)` ms, when it closes without the app closing it. Off by default.                                                         |
+| `protocols`    | The subprotocols to ask for, as `new WebSocket()` takes them.                                                                                                           |
+| `binaryType`   | `'blob'`, the default, or `'arraybuffer'`.                                                                                                                              |
+| `defaultValue` | The value before the first message.                                                                                                                                     |
+| `injector`     | The injector whose destruction closes the socket, outside an injection context.                                                                                         |
+
+What `onMessage`, `onOpen`, `when` and `backoff` throw goes to Angular's `ErrorHandler`; the socket and the resource carry on (a `when` or `backoff` that throws gives up reconnecting).
 
 `WebSocketResourceRef<T>` is Angular's `ResourceRef<T>` with two more members, `readyState()` and `send()`:
 
-| Member         | What it is                                                                                                                                                                          |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `value()`      | The latest message, through `parse` when there is one; `defaultValue`, or `undefined`, before the first.                                                                            |
-| `status()`     | `idle` without a URL, `loading` while it connects, `resolved` once it's open (and once the server closes it cleanly, keeping the last value), `error` when it fails or drops.       |
-| `error()`      | A `WebSocketResourceError` with the close `code` and `reason` (1006 for a socket that failed, or closed without the closing handshake), or what `parse` threw for the last message. |
-| `readyState()` | The socket's `readyState`: `WebSocket.CONNECTING`, `OPEN`, `CLOSING` or `CLOSED`, and `CLOSED` while there's no socket.                                                             |
-| `send(data)`   | Sends text, an `ArrayBuffer`, a view or a `Blob`. Throws a `DOMException` named `InvalidStateError` while there's no socket, or while it isn't open.                                |
-| `reload()`     | Closes the socket with 1000 and connects again to the same URL.                                                                                                                     |
-| `destroy()`    | Closes the socket with 1000, as the destruction of its injector does.                                                                                                               |
+| Member         | What it is                                                                                                                                                                                                                  |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `value()`      | The latest message, through `parse` when there is one; `defaultValue`, or `undefined`, before the first.                                                                                                                    |
+| `status()`     | `idle` without a URL, `loading` while it connects (`reloading` after `reload()` or a reconnect), `resolved` once it's open (and once the server closes it cleanly, keeping the last value), `error` when it fails or drops. |
+| `error()`      | A `WebSocketResourceError` with the close `code` and `reason` (1006 for a socket that failed, or closed without the closing handshake), or what `parse` threw for the last message.                                         |
+| `readyState()` | The socket's `readyState`: `WebSocket.CONNECTING`, `OPEN`, `CLOSING` or `CLOSED`, and `CLOSED` while there's no socket.                                                                                                     |
+| `send(data)`   | Sends text, an `ArrayBuffer`, a view or a `Blob`. Throws a `DOMException` named `InvalidStateError` while there's no socket, or while it isn't open.                                                                        |
+| `reload()`     | Closes the socket with 1000 and connects again to the same URL.                                                                                                                                                             |
+| `destroy()`    | Closes the socket with 1000, as the destruction of its injector does.                                                                                                                                                       |
 
 Outside an injection context, pass `injector`.
 
 ### Every message, or the latest
 
-`value()` is a signal, so it holds the latest message: when several arrive before anything reads it, readers see only the last. That's right for a feed of state, such as who's online or a price. When every message matters, such as events a store must apply in sequence, take them in `onMessage`. It's called with each message, in the order they arrive, once `parse` has read it and before it becomes the value:
+`value()` is a signal, so it holds the latest message: when several arrive before anything reads it, readers see only the last. That's right for a feed of state, such as who's online or a price. When every message matters, such as events a store must apply in sequence, read them in `onMessage`. It's called once for each message, with its raw data, in the order they arrive, synchronously as each arrives, before `parse` and before `value()` changes.
+
+`onMessage` doesn't depend on `parse`: it's called even for a message `parse` then throws on, and `parse` only feeds `value()`. So a consumer that must see every message parses inside `onMessage`, where it decides what a bad message means, and a bad message never puts the resource into its `error` state. Pair it with `onOpen`, called on every open, to catch up on what the socket missed while it was closed:
 
 ```ts
-readonly room = webSocketResource<RoomEvent>(() => this.roomUrl(), {
-  parse: (data) => JSON.parse(data as string) as RoomEvent,
-  onMessage: (event) => {
-    this.events.apply(event); // every event, in order
+interface RoomEvent {
+  readonly seq: number;
+  readonly kind: string;
+  readonly payload: unknown;
+}
+
+@Injectable({ providedIn: 'root' })
+export class RoomEvents {
+  private readonly store = inject(RoomStore);
+
+  readonly socket = webSocketResource(() => this.store.url(), {
+    onMessage: (data) => {
+      let event: RoomEvent;
+      try {
+        event = JSON.parse(data as string) as RoomEvent;
+      } catch {
+        return; // or log it: the resource stays as it is
+      }
+      if (event.seq !== this.store.lastSeq() + 1) {
+        void this.store.resync(); // a gap: fetch what was missed
+        return;
+      }
+      this.store.apply(event); // every event, in order
+    },
+    onOpen: () => {
+      void this.store.resync(); // catch up on what a reconnect missed
+    },
+    reconnect: {},
+  });
+}
+```
+
+`onOpen` is never coalesced. An `effect()` that reads `readyState()` runs only at change detection, so it misses a socket that drops and opens again in between; `onOpen` doesn't. It's called once `readyState()` is `OPEN`, and before `status()` is `resolved`.
+
+What `onMessage` or `onOpen` throws goes to Angular's `ErrorHandler`, and the socket and the resource carry on.
+
+### Reconnecting
+
+Without `reconnect`, the resource doesn't reconnect by itself: call `reload()`, or change the URL, when `status()` is `error`. With it, a socket that closes without the app closing it (that is, not for a new URL, `reload()` or `destroy()`) is opened again after a delay, through the resource's own `reload()`, so `onOpen` is called and the status moves as it would for one:
+
+```ts
+readonly prices = webSocketResource<Price>('wss://prices.example.com/feed', {
+  parse: (data) => JSON.parse(data as string) as Price,
+  reconnect: {
+    backoff: exponentialBackoff({ initial: 500, max: 10_000 }),
+    when: (close) => close.code !== 4401, // the server's "sign in again"
   },
 });
 ```
 
-`onMessage` isn't called for a message `parse` threw on. What `onMessage` throws goes to Angular's `ErrorHandler`, and the socket and the resource carry on.
-
-A `parse` that throws puts the resource in its `error` state until the next message. The resource doesn't reconnect by itself: call `reload()`, or change the URL, when `status()` is `error`.
+- **When.** `when(close)` decides, given the `CloseEvent`. By default it's any close but a clean one with code 1000, which is a server saying it's done. A connection that fails before it ever opens counts too.
+- **How long.** `backoff(attempt)` gives the delay in milliseconds before the `attempt`th try since a socket last opened, counting from 1; returning `undefined` gives up, leaving the resource as it would be without `reconnect`. The default, `exponentialBackoff()`, waits between half and all of a ceiling that starts at 1 s and doubles to 30 s; the jitter keeps clients a server dropped together from coming back together. `exponentialBackoff({ initial, max })` tunes it.
+- **The status.** While it waits, `status()` is `error`, and `error()` is the `WebSocketResourceError` of the close; while it connects again, `status()` is `reloading`. Once a socket opens, it's `resolved` and the count starts again.
+- **Cancelling.** A new URL, `reload()`, `destroy()` or the destruction of the injector cancels a reconnect that's waiting. There's never more than one socket, or one reconnect waiting, at a time.
 
 ## Compared with the alternatives
 
@@ -139,11 +210,12 @@ A `parse` that throws puts the resource in its `error` state until the next mess
 | Shape            | Event handlers             | An Observable to subscribe to                 | Signals: `value()`, `status()`, `error()`, `readyState()` |
 | Lifetime         | Yours to close             | Open while subscribed; yours to unsubscribe   | Closed with its injector, or by `destroy()`               |
 | Changing the URL | Close it and open another  | Complete it and make another                  | Automatic, from the URL's signals                         |
-| Messages         | Each `event.data`          | Each message, through `JSON.parse` by default | The latest message, through your `parse`                  |
+| Messages         | Each `event.data`          | Each message, through `JSON.parse` by default | The latest as `value()`, and each one in `onMessage`      |
 | Errors           | `error` and `close` events | The Observable errors                         | `status()` is `error`, with the close code                |
+| Reconnecting     | Yours to write             | `retry()` and `repeat()` operators            | `reconnect`, with a backoff                               |
 | Dependencies     | None                       | RxJS                                          | `@angular/core`                                           |
 
-Use the socket itself, or rxjs's `webSocket()`, when every message matters in order, such as a log or a queue of commands: the resource holds only the latest. Use `webSocketResource()` when a template or a `computed()` shows the latest state the server sent.
+Use `webSocketResource()` when a template or a `computed()` shows the latest state the server sent, and add `onMessage` when something must also see every message in order. Use rxjs's `webSocket()` when the messages are a stream you compose with operators.
 
 ## Contributing
 
