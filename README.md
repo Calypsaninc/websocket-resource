@@ -143,7 +143,7 @@ npm run format:check
 
 The browser tests need Playwright's Chromium (`npx playwright install --only-shell chromium`). The CI workflow runs all of these on each push and pull request.
 
-Publishing is set up, and off until the npm side is ready. The Publish workflow publishes from a GitHub release through npm's trusted publishing, with provenance and no token. It runs once a trusted publisher is configured for `@calypsan/websocket-resource` on npmjs.com (GitHub Actions, the repository `Calypsaninc/websocket-resource`, the workflow `publish.yml`, the environment `npm`) and the repository variable `NPM_TRUSTED_PUBLISHING` is `true`.
+Releases go out from a GitHub release. The Publish workflow stages the version on npm through npm's trusted publishing, with provenance and no token (the trusted publisher for `Calypsaninc/websocket-resource`, `publish.yml`, environment `npm`, may only stage). A maintainer then approves it on npmjs.com, or with `npm stage approve`, before it can be installed. The workflow runs while the repository variable `NPM_TRUSTED_PUBLISHING` is `true`.
 
 ## Licence
 

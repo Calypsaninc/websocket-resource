@@ -1,7 +1,9 @@
 name: Publish
 
-# Publishes the package to npm when a GitHub release is published, through
-# npm's trusted publishing (OpenID Connect, no token), with provenance.
+# Stages the package on npm when a GitHub release is published, through npm's
+# trusted publishing (OpenID Connect, no token), with provenance. A maintainer
+# approves the staged version on npmjs.com (or `npm stage approve`) before it
+# is installable; the trusted publisher is allowed to stage, not to publish.
 #
 # Off until the trusted publisher is set up on npmjs.com: the job runs only
 # while the repository variable NPM_TRUSTED_PUBLISHING is `true`.
@@ -31,6 +33,8 @@ jobs:
           node-version-file: .nvmrc
           registry-url: https://registry.npmjs.org
           cache: npm
+      # npm stage needs npm 11.19 or later; Node 24's bundled npm may be older.
+      - run: npm install --global npm@^11.19.0
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
@@ -38,6 +42,6 @@ jobs:
       - run: npm run test:node
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm run test:browser
-      - name: Publish
+      - name: Stage for publishing
         working-directory: dist/websocket-resource
-        run: npm publish --provenance --access public
+        run: npm stage publish --provenance --access public
