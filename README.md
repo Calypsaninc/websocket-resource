@@ -127,17 +127,19 @@ type WebSocketMessageData = string | ArrayBuffer | Blob;
 
 What `onMessage`, `onOpen`, `when` and `backoff` throw goes to Angular's `ErrorHandler`; the socket and the resource carry on (a `when` or `backoff` that throws gives up reconnecting).
 
-`WebSocketResourceRef<T>` is Angular's `ResourceRef<T>` with two more members, `readyState()` and `send()`:
+`WebSocketResourceRef<T>` is Angular's `ResourceRef<T>` with four more members, `readyState()`, `reconnecting()`, `attempt()` and `send()`:
 
-| Member         | What it is                                                                                                                                                                                                                  |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `value()`      | The latest message, through `parse` when there is one; `defaultValue`, or `undefined`, before the first.                                                                                                                    |
-| `status()`     | `idle` without a URL, `loading` while it connects (`reloading` after `reload()` or a reconnect), `resolved` once it's open (and once the server closes it cleanly, keeping the last value), `error` when it fails or drops. |
-| `error()`      | A `WebSocketResourceError` with the close `code` and `reason` (1006 for a socket that failed, or closed without the closing handshake), or what `parse` threw for the last message.                                         |
-| `readyState()` | The socket's `readyState`: `WebSocket.CONNECTING`, `OPEN`, `CLOSING` or `CLOSED`, and `CLOSED` while there's no socket.                                                                                                     |
-| `send(data)`   | Sends text, an `ArrayBuffer`, a view or a `Blob`. Throws a `DOMException` named `InvalidStateError` while there's no socket, or while it isn't open.                                                                        |
-| `reload()`     | Closes the socket with 1000 and connects again to the same URL.                                                                                                                                                             |
-| `destroy()`    | Closes the socket with 1000, as the destruction of its injector does.                                                                                                                                                       |
+| Member           | What it is                                                                                                                                                                                                                           |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `value()`        | The latest message, through `parse` when there is one; `defaultValue`, or `undefined`, before the first.                                                                                                                             |
+| `status()`       | `idle` without a URL, `loading` while it connects (`reloading` after `reload()` or a reconnect), `resolved` once it's open (and once the server closes it cleanly, keeping the last value), `error` when it fails or drops.          |
+| `error()`        | A `WebSocketResourceError` with the close `code` and `reason` (1006 for a socket that failed, or closed without the closing handshake), or what `parse` threw for the last message.                                                  |
+| `readyState()`   | The socket's `readyState`: `WebSocket.CONNECTING`, `OPEN`, `CLOSING` or `CLOSED`, and `CLOSED` while there's no socket.                                                                                                              |
+| `reconnecting()` | Whether it's reconnecting: `true` from when a retry is scheduled, and while it connects, until a socket opens, `backoff` gives up, or the app ends it with a new URL, `reload()` or `destroy()`. Always `false` without `reconnect`. |
+| `attempt()`      | The retry it's on, the `attempt` given to `backoff`: from 1, and 0 while it isn't reconnecting.                                                                                                                                      |
+| `send(data)`     | Sends text, an `ArrayBuffer`, a view or a `Blob`. Throws a `DOMException` named `InvalidStateError` while there's no socket, or while it isn't open.                                                                                 |
+| `reload()`       | Closes the socket with 1000 and connects again to the same URL.                                                                                                                                                                      |
+| `destroy()`      | Closes the socket with 1000, as the destruction of its injector does.                                                                                                                                                                |
 
 Outside an injection context, pass `injector`.
 
@@ -201,7 +203,30 @@ readonly prices = webSocketResource<Price>('wss://prices.example.com/feed', {
 - **When.** `when(close)` decides, given the `CloseEvent`. By default it's any close but a clean one with code 1000, which is a server saying it's done. A connection that fails before it ever opens counts too.
 - **How long.** `backoff(attempt)` gives the delay in milliseconds before the `attempt`th try since a socket last opened, counting from 1; returning `undefined` gives up, leaving the resource as it would be without `reconnect`. The default, `exponentialBackoff()`, waits between half and all of a ceiling that starts at 1 s and doubles to 30 s; the jitter keeps clients a server dropped together from coming back together. `exponentialBackoff({ initial, max })` tunes it.
 - **The status.** While it waits, `status()` is `error`, and `error()` is the `WebSocketResourceError` of the close; while it connects again, `status()` is `reloading`. Once a socket opens, it's `resolved` and the count starts again.
-- **Cancelling.** A new URL, `reload()`, `destroy()` or the destruction of the injector cancels a reconnect that's waiting. There's never more than one socket, or one reconnect waiting, at a time.
+- **Reconnecting, or disconnected.** `reconnecting()` is `true` from when a retry is scheduled until a socket opens, `backoff` gives up, or the app ends it, and `attempt()` is the retry it's on. Both are `false` and 0 once a socket opens and after giving up, so `reconnecting()` tells an `error` that's being retried from one that isn't.
+- **Cancelling.** A new URL, `reload()`, `destroy()` or the destruction of the injector cancels a reconnect that's waiting, and `reconnecting()` is `false` again. There's never more than one socket, or one reconnect waiting, at a time.
+
+A template can show the difference, and offer to try now:
+
+```ts
+@Component({
+  selector: 'app-connection',
+  template: `
+    @if (feed.reconnecting()) {
+      <p>Reconnecting… (attempt {{ feed.attempt() }})</p>
+      <button (click)="feed.reload()">Retry now</button>
+    } @else if (feed.status() === 'error') {
+      <p>Disconnected: {{ feed.error()?.message }}</p>
+      <button (click)="feed.reload()">Retry</button>
+    }
+  `,
+})
+export class Connection {
+  readonly feed = webSocketResource('wss://example.com/feed', { reconnect: {} });
+}
+```
+
+`reload()` connects at once, and ends the reconnecting: if that socket drops too, the count starts again from 1. While a retry is connecting, `status()` is `reloading`, and `reload()` does nothing.
 
 ## Compared with the alternatives
 

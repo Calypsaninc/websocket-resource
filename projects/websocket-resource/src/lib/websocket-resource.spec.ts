@@ -665,6 +665,168 @@ describe('webSocketResource', () => {
     expect(chat.status()).toBe('error');
   });
 
+  it('is never reconnecting, at attempt 0, without reconnect', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const chat = create('wss://example.com/chat');
+    expect(chat.reconnecting()).toBe(false);
+    expect(chat.attempt()).toBe(0);
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(60_000);
+    expect(chat.reconnecting()).toBe(false);
+    expect(chat.attempt()).toBe(0);
+  });
+
+  it('is reconnecting from a retry being scheduled, through its attempt, until a socket opens', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const given: number[] = [];
+    const chat = create('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          given.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    latest().open();
+    await settle();
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([false, 0]);
+
+    latest().end(1006, false);
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([true, 1]);
+    await wait(100);
+    expect(chat.status()).toBe('reloading');
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([true, 1]);
+
+    latest().end(1006, false);
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([true, 2]);
+    await wait(100);
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([true, 2]);
+    expect(given).toEqual([1, 2]);
+
+    // Already settled by the time onOpen runs.
+    const states: [boolean, number][] = [];
+    latest().onopen = ((handler) => (event: { type: string }) => {
+      handler?.(event);
+      states.push([chat.reconnecting(), chat.attempt()]);
+    })(latest().onopen);
+    latest().open();
+    expect(states).toEqual([[false, 0]]);
+    expect([chat.reconnecting(), chat.attempt()]).toEqual([false, 0]);
+  });
+
+  it('stops reconnecting when backoff gives up, or when or backoff throws', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    handleErrors();
+    const givingUp = create('wss://example.com/a', {
+      reconnect: { backoff: (attempt) => (attempt < 2 ? 10 : undefined) },
+    });
+    await settle();
+    latest().end(1006, false);
+    expect([givingUp.reconnecting(), givingUp.attempt()]).toEqual([true, 1]);
+    await wait(10);
+    latest().end(1006, false);
+    expect([givingUp.reconnecting(), givingUp.attempt()]).toEqual([false, 0]);
+
+    // A retry whose own close when turns down.
+    let again = true;
+    const declining = create('wss://example.com/b', {
+      reconnect: { backoff: () => 10, when: () => again },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(10);
+    expect([declining.reconnecting(), declining.attempt()]).toEqual([true, 1]);
+    again = false;
+    latest().end(1006, false);
+    expect([declining.reconnecting(), declining.attempt()]).toEqual([false, 0]);
+
+    let whenThrows = false;
+    const throwing = create('wss://example.com/c', {
+      reconnect: {
+        backoff: (attempt) => {
+          if (attempt > 1) throw new Error('no backoff');
+          return 10;
+        },
+        when: () => {
+          if (whenThrows) throw new Error('no answer');
+          return true;
+        },
+      },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(10);
+    latest().end(1006, false);
+    expect([throwing.reconnecting(), throwing.attempt()]).toEqual([false, 0]);
+    await settle();
+    expect(throwing.reload()).toBe(true);
+    await settle();
+    expect(FakeSocket.sockets.at(-1)?.url).toBe('wss://example.com/c');
+    expect(FakeSocket.sockets.at(-1)?.readyState).toBe(0);
+    whenThrows = true;
+    latest().end(1006, false);
+    expect([throwing.reconnecting(), throwing.attempt()]).toEqual([false, 0]);
+  });
+
+  it('stops reconnecting for reload(), a new URL, destroy() and its injector', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const reconnect = { backoff: () => 100 };
+
+    const reloaded = create('wss://example.com/reloaded', { reconnect });
+    await settle();
+    latest().end(1006, false);
+    expect(reloaded.reconnecting()).toBe(true);
+    await settle();
+    expect(reloaded.reload()).toBe(true);
+    await settle();
+    expect([reloaded.reconnecting(), reloaded.attempt()]).toEqual([false, 0]);
+    // A failure after it starts from 1 again.
+    latest().end(1006, false);
+    expect([reloaded.reconnecting(), reloaded.attempt()]).toEqual([true, 1]);
+
+    const room = signal<string | undefined>('general');
+    const moved = create(
+      () => {
+        const name = room();
+        return name ? `wss://example.com/rooms/${name}` : undefined;
+      },
+      { reconnect },
+    );
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    // While the retry itself connects.
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([true, 1]);
+    room.set('random');
+    await settle();
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([false, 0]);
+    latest().end(1006, false);
+    expect(moved.reconnecting()).toBe(true);
+    room.set(undefined);
+    await settle();
+    expect([moved.reconnecting(), moved.attempt()]).toEqual([false, 0]);
+
+    const destroyed = create('wss://example.com/destroyed', { reconnect });
+    await settle();
+    latest().end(1006, false);
+    expect(destroyed.reconnecting()).toBe(true);
+    destroyed.destroy();
+    expect([destroyed.reconnecting(), destroyed.attempt()]).toEqual([false, 0]);
+
+    const injector = createEnvironmentInjector([], TestBed.inject(EnvironmentInjector));
+    // Angular's EnvironmentInjector implements Injector rather than extending it.
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- It's the injector Angular gives for this.
+    const owned = webSocketResource('wss://example.com/injector', { injector, reconnect });
+    await settle();
+    latest().end(1006, false);
+    expect(owned.reconnecting()).toBe(true);
+    injector.destroy();
+    expect([owned.reconnecting(), owned.attempt()]).toEqual([false, 0]);
+  });
+
   it('uses exponentialBackoff() by default', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     vi.spyOn(Math, 'random').mockReturnValue(0);

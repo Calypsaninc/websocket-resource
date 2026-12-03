@@ -107,6 +107,18 @@ export type WebSocketResourceRef<T> = ResourceRef<T> & {
    */
   readonly readyState: Signal<number>;
   /**
+   * Whether it's reconnecting: `true` from when a retry is scheduled, and
+   * while that retry connects, until a socket opens, `backoff` gives up, or
+   * the app ends it with a new URL, `reload()` or `destroy()`. Always
+   * `false` without `reconnect`.
+   */
+  readonly reconnecting: Signal<boolean>;
+  /**
+   * The retry it's on, the `attempt` given to `backoff`: from 1, and 0 while
+   * it isn't reconnecting.
+   */
+  readonly attempt: Signal<number>;
+  /**
    * Sends a message on the open socket: text, or binary as an
    * `ArrayBuffer`, a view or a `Blob`.
    *
@@ -294,9 +306,13 @@ export function webSocketResource<T>(
   const when = reconnect?.when ?? reconnectUnlessDone;
   const readyState = signal(CLOSED);
   let socket: WebSocket | undefined;
-  // The tries since a socket last opened, and the one waiting, if any.
-  let attempt = 0;
+  // The retry the resource is on, counting from 1, and whether one is
+  // waiting or connecting; the timer of the one waiting, if any; and
+  // whether the next abort is the resource's own reload() for a retry.
+  const attempt = signal(0);
+  const reconnecting = signal(false);
   let retry: ReturnType<typeof setTimeout> | undefined;
+  let retryingReload = false;
 
   /**
    * Calls one of the caller's callbacks, giving what it throws to Angular's
@@ -314,10 +330,13 @@ export function webSocketResource<T>(
     }
   };
 
-  /** Cancels the reconnect that's waiting, if one is. */
-  const cancelRetry = (): void => {
+  /** Stops reconnecting: cancels the retry that's waiting, if one is, and counts from 0 again. */
+  const stopRetrying = (): void => {
     clearTimeout(retry);
     retry = undefined;
+    retryingReload = false;
+    reconnecting.set(false);
+    attempt.set(0);
   };
 
   /**
@@ -365,26 +384,28 @@ export function webSocketResource<T>(
        * @returns Whether a reconnect is waiting.
        */
       const retryAfter = (close: CloseEvent): boolean => {
-        if (!reconnect || !guarded(() => when(close))) return false;
-        attempt += 1;
-        const delay = guarded(() => backoff(attempt));
+        if (!reconnect) return false;
+        const next = attempt() + 1;
+        const delay = guarded(() => when(close)) ? guarded(() => backoff(next)) : undefined;
         if (delay === undefined) {
-          // Giving up: a reload() starts counting again.
-          attempt = 0;
+          stopRetrying();
           return false;
         }
-        cancelRetry();
+        clearTimeout(retry);
+        attempt.set(next);
+        reconnecting.set(true);
         retry = setTimeout(() => {
           retry = undefined;
-          ref.reload();
+          retryingReload = ref.reload();
         }, delay);
         return true;
       };
 
       opened.onopen = (event: Event) => {
         open = true;
-        attempt = 0;
         sync();
+        reconnecting.set(false);
+        attempt.set(0);
         if (onOpen) {
           guarded(() => {
             onOpen(event);
@@ -420,10 +441,11 @@ export function webSocketResource<T>(
         else reject(error);
       };
       // A new URL, reload() or destroy() closes this socket, before the
-      // next one, if any, is opened, and cancels a reconnect it was waiting
-      // for.
+      // next one, if any, is opened, and stops reconnecting, unless it's
+      // the resource's own reload() for a retry.
       abortSignal.addEventListener('abort', () => {
-        cancelRetry();
+        if (retryingReload) retryingReload = false;
+        else stopRetrying();
         socket = undefined;
         readyState.set(CLOSED);
         opened.close(NORMAL_CLOSURE);
@@ -442,6 +464,8 @@ export function webSocketResource<T>(
 
   return Object.assign(ref, {
     readyState: readyState.asReadonly(),
+    reconnecting: reconnecting.asReadonly(),
+    attempt: attempt.asReadonly(),
     /**
      * Sends `data` on the resource's socket.
      *

@@ -248,11 +248,18 @@ describe('webSocketResource in a browser', () => {
       expect(chat.status()).toBe('resolved');
     });
     expect(opens).toBe(1);
+    expect(chat.reconnecting()).toBe(false);
     chat.send('drop');
+    await until(() => {
+      expect(chat.reconnecting()).toBe(true);
+    });
+    expect(chat.attempt()).toBe(1);
     await until(() => {
       expect(opened).toHaveLength(2);
       expect(chat.status()).toBe('resolved');
     });
+    expect(chat.reconnecting()).toBe(false);
+    expect(chat.attempt()).toBe(0);
     expect((await socketAt(0).closed).code).toBe(1006);
     expect(opens).toBe(2);
     expect(chat.readyState()).toBe(WebSocket.OPEN);
