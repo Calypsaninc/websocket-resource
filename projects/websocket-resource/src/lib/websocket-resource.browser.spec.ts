@@ -287,4 +287,33 @@ describe('webSocketResource in a browser', () => {
       expect(chat.value()).toBe('back');
     });
   });
+
+  it('ends a handshake the server never answers after connectTimeout, and closes the socket', async () => {
+    const stalled = create(`${origin}/stall`, { connectTimeout: 300 });
+    await until(() => {
+      expect(stalled.status()).toBe('error');
+    });
+    expect(stalled.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(stalled.readyState()).toBe(WebSocket.CLOSED);
+    expect((await socketAt(0).closed).wasClean).toBe(false);
+  });
+
+  it('keeps the backoff growing while the server closes each socket at once with 4001', async () => {
+    const attempts: number[] = [];
+    const refused = create(`${origin}/unauthorized`, {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return attempt < 3 ? 20 : undefined;
+        },
+        when: (close) => close.code === 4001,
+      },
+    });
+    await until(() => {
+      expect(attempts).toEqual([1, 2, 3]);
+      expect(refused.reconnecting()).toBe(false);
+    });
+    expect(opened).toHaveLength(3);
+    expect(refused.error()).toEqual(new WebSocketResourceError(4001, 'unauthorized'));
+  });
 });
