@@ -559,6 +559,8 @@ describe('webSocketResource', () => {
     latest().message('after');
     await settle();
     expect(chat.value()).toBe('after');
+    // Once it has stayed open for stableAfter (5 s by default).
+    await wait(5000);
     latest().end(1006, false);
     await wait(100);
     expect(attempts).toEqual([1, 2, 3, 1]);
@@ -1107,6 +1109,119 @@ describe('webSocketResource', () => {
     expect(chat.readyState()).toBe(3);
     expect(chat.status()).toBe('error');
     expect(chat.error()?.message).toBe('unsupported binaryType');
+  });
+});
+
+describe('reconnecting after a socket that closes straight after it opens', () => {
+  it('keeps counting attempts, so the backoff grows, when each socket closes at once, as for an auth close', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    const chat = create('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    for (let socket = 0; socket < 4; socket++) {
+      latest().open();
+      await settle();
+      expect(chat.reconnecting()).toBe(false);
+      expect(chat.attempt()).toBe(0);
+      latest().end(4001, true, 'unauthorized');
+      await settle();
+      expect(chat.attempt()).toBe(socket + 1);
+      await wait(100);
+    }
+    expect(attempts).toEqual([1, 2, 3, 4]);
+  });
+
+  it('counts from 1 again once a socket has stayed open for 5 s, by default', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    create('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await wait(4999);
+    latest().end(1006, false);
+    await wait(100);
+    expect(attempts).toEqual([1, 2]);
+    latest().open();
+    await wait(5000);
+    latest().end(1006, false);
+    await wait(100);
+    expect(attempts).toEqual([1, 2, 1]);
+  });
+
+  it("doesn't count a socket that closed as stable while the next try waits longer than stableAfter", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    create('wss://example.com/chat', {
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 6000;
+        },
+      },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(6000);
+    latest().open();
+    latest().end(4001, true, 'unauthorized');
+    // The wait outlasts the 5 s the socket would have had to stay open.
+    await wait(6000);
+    latest().end(1006, false);
+    await settle();
+    expect(attempts).toEqual([1, 2, 3]);
+  });
+
+  it('counts from 1 again after reconnect.stableAfter, when given', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    const delays = recordTimerDelays();
+    create('wss://example.com/chat', {
+      reconnect: {
+        stableAfter: 999.5,
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await wait(999);
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await wait(1000);
+    latest().end(1006, false);
+    await wait(100);
+    expect(attempts).toEqual([1, 2, 1]);
+    expect(delays).toContain(1000);
+    expectTimerSafe(delays);
+  });
+
+  it('refuses a stableAfter that is not a non-negative finite number', () => {
+    for (const stableAfter of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => create('wss://example.com/chat', { reconnect: { stableAfter } })).toThrow(
+        RangeError,
+      );
+    }
   });
 });
 
