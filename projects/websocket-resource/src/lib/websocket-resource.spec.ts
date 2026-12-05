@@ -1225,6 +1225,150 @@ describe('reconnecting after a socket that closes straight after it opens', () =
   });
 });
 
+describe('connectTimeout', () => {
+  it('ends a socket that has not opened within connectTimeout as a 1006 failure', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const feed = create('wss://example.com/feed', { connectTimeout: 2000 });
+    await settle();
+    await wait(1999);
+    expect(feed.status()).toBe('loading');
+    expect(feed.readyState()).toBe(0);
+    await wait(1);
+    expect(feed.status()).toBe('error');
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(feed.error()?.message).toBe('The WebSocket closed with code 1006: connect timeout.');
+    expect(feed.readyState()).toBe(3);
+    expect(latest().closedWith).toBe(1000);
+  });
+
+  it('gives reconnect.when the timeout as an unclean 1006 close, and reconnects after it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const closes: unknown[] = [];
+    const feed = create('wss://example.com/feed', {
+      connectTimeout: 2000,
+      reconnect: {
+        backoff: () => 100,
+        when: (close) => {
+          closes.push({ code: close.code, reason: close.reason, wasClean: close.wasClean });
+          return true;
+        },
+      },
+    });
+    await settle();
+    await wait(2000);
+    expect(closes).toEqual([{ code: 1006, reason: 'connect timeout', wasClean: false }]);
+    expect(feed.reconnecting()).toBe(true);
+    expect(feed.attempt()).toBe(1);
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(2);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it('gives up on a handshake after 10 s by default', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const feed = create('wss://example.com/feed');
+    await settle();
+    await wait(9999);
+    expect(feed.status()).toBe('loading');
+    await wait(1);
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+  });
+
+  it('waits as long as the platform does with connectTimeout: false', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const feed = create('wss://example.com/feed', { connectTimeout: false });
+    await settle();
+    await wait(600_000);
+    expect(feed.status()).toBe('loading');
+    expect(feed.readyState()).toBe(0);
+  });
+
+  it('stops the timeout once the socket opens, fails, or the app closes it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const opens = create('wss://example.com/opens', { connectTimeout: 2000 });
+    await settle();
+    await wait(1999);
+    latest().open();
+    await wait(60_000);
+    expect(opens.status()).toBe('resolved');
+    expect(latest().closedWith).toBeUndefined();
+
+    const fails = create('wss://example.com/fails', { connectTimeout: 2000 });
+    await settle();
+    latest().end(1006, false, 'refused');
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+    await wait(60_000);
+    expect(fails.error()).toEqual(new WebSocketResourceError(1006, 'refused'));
+
+    const room = signal('a');
+    const moved = create(() => `wss://example.com/${room()}`, { connectTimeout: 2000 });
+    await settle();
+    await wait(1000);
+    room.set('b');
+    await settle();
+    await wait(1500);
+    expect(moved.status()).toBe('loading');
+    expect(latest().url).toBe('wss://example.com/b');
+  });
+
+  it('ignores what a socket it timed out does after', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let opens = 0;
+    const feed = create('wss://example.com/feed', {
+      connectTimeout: 2000,
+      onOpen: () => {
+        opens += 1;
+      },
+    });
+    await settle();
+    await wait(2000);
+    const timedOut = latest();
+    timedOut.open();
+    timedOut.end(1011, true, 'late');
+    await settle();
+    expect(opens).toBe(0);
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(feed.readyState()).toBe(3);
+  });
+
+  it('rounds a fractional connectTimeout up to whole milliseconds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const delays = recordTimerDelays();
+    create('wss://example.com/feed', { connectTimeout: 2500.5 });
+    await settle();
+    expect(delays).toContain(2501);
+    expectTimerSafe(delays);
+  });
+
+  it('refuses a connectTimeout that is not a positive finite number', () => {
+    for (const connectTimeout of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => create('wss://example.com/feed', { connectTimeout })).toThrow(RangeError);
+    }
+  });
+
+  it('leaves no timer behind once destroyed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const connecting = create('wss://example.com/connecting', { reconnect: {} });
+    await settle();
+    connecting.destroy();
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+
+    const unstable = create('wss://example.com/unstable', { reconnect: { backoff: () => 100 } });
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await settle();
+    unstable.destroy();
+    await settle();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe('timer delays', () => {
   it('rounds a fractional backoff up to whole milliseconds, which Lynx would fire at once', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

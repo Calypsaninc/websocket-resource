@@ -67,6 +67,14 @@ export interface WebSocketResourceOptions<T> {
    * closing it. Off without it; `{}` turns it on with the defaults.
    */
   readonly reconnect?: WebSocketReconnectOptions;
+  /**
+   * How long, in milliseconds, a socket may take to open: 10 000 by
+   * default, or `false` to wait as long as the platform does. A socket that
+   * hasn't opened by then is closed, and ends as one that failed to connect
+   * does: a {@link WebSocketResourceError} with code 1006 and the reason
+   * `'connect timeout'`, after which `reconnect`, if on, takes over.
+   */
+  readonly connectTimeout?: number | false;
   /** The value before the first message arrives. */
   readonly defaultValue?: NoInfer<T>;
   /**
@@ -83,9 +91,12 @@ export interface WebSocketResourceOptions<T> {
 export interface WebSocketReconnectOptions {
   /**
    * How long to wait, in milliseconds, before the `attempt`th try since the
-   * last socket that opened, counting from 1; `undefined` gives up, and
-   * leaves the resource as it would be without `reconnect`. By default
-   * {@link exponentialBackoff}: from about a second, doubling to about 30.
+   * last socket that stayed open for `stableAfter`, counting from 1;
+   * `undefined` gives up, and leaves the resource as it would be without
+   * `reconnect`. The timer gets it rounded up to a whole millisecond, and
+   * no more than the longest a timer takes (2 147 483 647 ms, about 24.8
+   * days). By default {@link exponentialBackoff}: from about a second,
+   * doubling to about 30.
    */
   readonly backoff?: (attempt: number) => number | undefined;
   /**
@@ -215,6 +226,24 @@ const MAX_TIMER_DELAY = 2_147_483_647;
  */
 const timerDelay = (milliseconds: number): number =>
   Math.min(Math.ceil(milliseconds), MAX_TIMER_DELAY);
+
+/**
+ * How long a socket may take to open, by default, in milliseconds.
+ *
+ * @remarks
+ * A handshake is a TCP connect, a TLS handshake and the HTTP upgrade, about
+ * three round trips: well under a second on a good network, and a few
+ * seconds on a poor mobile one. Some platforms never give up on one the
+ * server doesn't answer: on devices, iOS failed it after 61 s, and
+ * Android's OkHttp never did, leaving the resource `loading` for good. Ten
+ * seconds is OkHttp's own default connect timeout, and Phoenix's socket
+ * client's: past any handshake that is going to complete, and soon enough
+ * that a phone on a half-open network gets to reconnect.
+ */
+const DEFAULT_CONNECT_TIMEOUT = 10_000;
+
+/** The close reason of a socket that didn't open within `connectTimeout`. */
+const CONNECT_TIMEOUT_REASON = 'connect timeout';
 
 /** What {@link exponentialBackoff} takes. */
 export interface ExponentialBackoffOptions {
@@ -374,13 +403,30 @@ export function webSocketResource<T = WebSocketMessageData>(
  * @returns The resource.
  * @throws The error `resource()` throws when it's called outside an
  *   injection context without an `injector`.
+ * @throws A `RangeError` when `connectTimeout` isn't `false` or a positive,
+ *   finite number, or `reconnect.stableAfter` isn't a non-negative, finite
+ *   number.
  */
 export function webSocketResource<T>(
   url: WebSocketResourceUrl,
   options: WebSocketResourceOptions<T> = {},
 ): WebSocketResourceRef<T | undefined> {
-  const { parse, onMessage, onOpen, reconnect, defaultValue, protocols, binaryType, injector } =
-    options;
+  const {
+    parse,
+    onMessage,
+    onOpen,
+    reconnect,
+    connectTimeout = DEFAULT_CONNECT_TIMEOUT,
+    defaultValue,
+    protocols,
+    binaryType,
+    injector,
+  } = options;
+  if (connectTimeout !== false && (!Number.isFinite(connectTimeout) || connectTimeout <= 0)) {
+    throw new RangeError(
+      `connectTimeout must be a positive number of milliseconds or false, not ${String(connectTimeout)}.`,
+    );
+  }
   const backoff = reconnect?.backoff ?? exponentialBackoff();
   const when = reconnect?.when ?? reconnectUnlessDone;
   const stableAfter = reconnect?.stableAfter ?? DEFAULT_STABLE_AFTER;
@@ -465,11 +511,15 @@ export function webSocketResource<T>(
       const opened = new WebSocket(to, protocols);
       socket = opened;
       let open = false;
+      // Ends this socket if it hasn't opened within connectTimeout.
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
       // Counts the attempts from 1 again once this socket has stayed open.
       let stableTimer: ReturnType<typeof setTimeout> | undefined;
 
-      /** Stops waiting for this socket to count as stable. */
-      const clearStableTimer = (): void => {
+      /** Stops this socket's timers: the connect timeout, and the wait to count it as stable. */
+      const clearTimers = (): void => {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
         clearTimeout(stableTimer);
         stableTimer = undefined;
       };
@@ -491,7 +541,7 @@ export function webSocketResource<T>(
         } else {
           stopRetrying();
         }
-        clearStableTimer();
+        clearTimers();
         detach();
         if (socket === opened) {
           socket = undefined;
@@ -573,6 +623,8 @@ export function webSocketResource<T>(
       opened.onopen = (event: Event) => {
         if (abortSignal.aborted) return;
         open = true;
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
         sync();
         if (socket === opened) {
           protocol.set(opened.protocol);
@@ -606,11 +658,14 @@ export function webSocketResource<T>(
           value.set({ error: asError(thrown) });
         }
       };
-      opened.onclose = (event: CloseEvent) => {
-        clearStableTimer();
-        sync();
-        // A socket the resource closed itself is no longer its concern.
-        if (abortSignal.aborted) return;
+      /**
+       * Ends the resource's use of this socket after a close the app didn't
+       * cause: waits to reconnect, if `reconnect` says to, and settles the
+       * stream.
+       *
+       * @param event - The close.
+       */
+      const ended = (event: CloseEvent): void => {
         if (socket === opened) {
           socket = undefined;
           protocol.set('');
@@ -626,6 +681,34 @@ export function webSocketResource<T>(
         if (open) value.set({ error });
         else reject(error);
       };
+
+      opened.onclose = (event: CloseEvent) => {
+        clearTimers();
+        sync();
+        // A socket the resource closed itself is no longer its concern.
+        if (abortSignal.aborted) return;
+        ended(event);
+      };
+
+      if (connectTimeout !== false) {
+        connectTimer = setTimeout(() => {
+          connectTimer = undefined;
+          // The socket is abandoned: nothing it does after is the resource's.
+          detach();
+          if (opened.readyState < CLOSING) {
+            opened.close(NORMAL_CLOSURE);
+          }
+          if (socket === opened) readyState.set(CLOSED);
+          // CloseEvent has no constructor on some platforms, such as Lynx's
+          // main thread, so the close is an object with its fields.
+          ended({
+            type: 'close',
+            code: ABNORMAL_CLOSURE,
+            reason: CONNECT_TIMEOUT_REASON,
+            wasClean: false,
+          } as CloseEvent);
+        }, timerDelay(connectTimeout));
+      }
     });
 
   const ref = resource<T | undefined, string | URL | undefined>({
