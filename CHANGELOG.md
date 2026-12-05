@@ -2,6 +2,16 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+Fixes from running the package on devices with AngularLynx (`Calypsaninc/mobile-proving`).
+
+- **Fix:** Every timer the package sets gets a whole number of milliseconds, rounded up, and no more than the longest delay a timer takes (2 147 483 647 ms). AngularLynx fires a timer with a fractional delay at once, and `exponentialBackoff()`'s jittered delays are almost always fractions, so on AngularLynx a dropped socket reconnected every few milliseconds (460 attempts in 20 s on Android, 1,180 on iOS). Every platform fires a timer at once past the longest delay, so a `backoff` that returned more now waits the longest instead. A `backoff` of your own is rounded too.
+- **Fix:** The attempts behind `backoff` count from 1 again only once a socket has stayed open for `reconnect.stableAfter` ms, 5000 by default, rather than as soon as one opens. A server that accepts the handshake and closes at once, as one refusing a stale token does, used to reset the backoff on every try, so it never grew (332 attempts in 15 s on Android with 0.3.0); now each such socket counts as one more failed attempt. `attempt()` and `reconnecting()` still read 0 and `false` while a socket is open.
+- `connectTimeout`: how long a socket may take to open, 10 000 ms by default, or `false` to wait as long as the platform does. A socket that hasn't opened by then is closed and ends as a failed connection, a `WebSocketResourceError` with 1006 and the reason `'connect timeout'`, after which `reconnect`, if on, takes over. iOS gave up on a handshake the server never answered after about 61 s, and Android never did, so the resource stayed `loading` for good. This is on by default, so a handshake slower than 10 s now fails where it used to wait.
+- `webSocketResource()` throws a `RangeError` for a `connectTimeout` that isn't `false` or a positive, finite number, and a `reconnect.stableAfter` that isn't a non-negative, finite number.
+- Docs: the README's Platforms section has AngularLynx's results, from a probe app on the Android 17 emulator and the iOS 27 Simulator, and where its `WebSocket` differs from a browser's. The Reconnecting section explains `stableAfter`, `connectTimeout`, and why a `when` should usually return `false` for a server's auth codes.
+
 ## 0.3.0
 
 - **Breaking:** A clean close with any code other than `1000` (such as `1001` Going Away or `1008` Policy Violation) now puts the resource into its `error` state with a `WebSocketResourceError` (and resets `socket`/`protocol()`), rather than leaving it `resolved`. Normal `1000` closures keep the last value.
