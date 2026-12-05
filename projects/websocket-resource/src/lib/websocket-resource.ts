@@ -93,6 +93,13 @@ export interface WebSocketReconnectOptions {
    * a clean one with code 1000, which is a server saying it's done.
    */
   readonly when?: (close: CloseEvent) => boolean;
+  /**
+   * How long, in milliseconds, a socket must stay open before the attempts
+   * count from 1 again: 5000 by default. A socket that closes sooner, as
+   * when a server accepts the handshake and then closes at once for a stale
+   * token, counts as one more failed attempt, so the backoff keeps growing.
+   */
+  readonly stableAfter?: number;
 }
 
 /**
@@ -170,6 +177,21 @@ const DEFAULT_INITIAL_DELAY = 1000;
 
 /** The longest delay before any reconnect, by default, in milliseconds. */
 const DEFAULT_MAX_DELAY = 30_000;
+
+/**
+ * How long a socket must stay open, by default, before reconnect attempts
+ * count from 1 again, in milliseconds.
+ *
+ * @remarks
+ * A server that refuses a stale token accepts the handshake and closes at
+ * once, since a refused handshake reaches a client only as 1006: on devices
+ * that close came within one round trip of the open, a few milliseconds on
+ * a local network and well under a second on a slow mobile one. Five
+ * seconds is far past that, and what `reconnecting-websocket` uses for the
+ * same purpose (`minUptime`); a socket that keeps dropping sooner is
+ * flapping, and its backoff should grow too.
+ */
+const DEFAULT_STABLE_AFTER = 5000;
 
 /**
  * The longest delay a timer takes, in milliseconds: every platform fires a
@@ -361,6 +383,12 @@ export function webSocketResource<T>(
     options;
   const backoff = reconnect?.backoff ?? exponentialBackoff();
   const when = reconnect?.when ?? reconnectUnlessDone;
+  const stableAfter = reconnect?.stableAfter ?? DEFAULT_STABLE_AFTER;
+  if (!Number.isFinite(stableAfter) || stableAfter < 0) {
+    throw new RangeError(
+      `reconnect.stableAfter must be a non-negative number of milliseconds, not ${String(stableAfter)}.`,
+    );
+  }
   const readyState = signal(CLOSED);
   const protocol = signal('');
   let socket: WebSocket | undefined;
@@ -370,6 +398,10 @@ export function webSocketResource<T>(
   // hiding an explicit URL change, reload() or destroy().
   const attempt = signal(0);
   const reconnecting = signal(false);
+  // The last attempt given to backoff since a socket stayed open for
+  // stableAfter: unlike attempt(), which is 0 once a socket opens, it's
+  // kept through a socket that closes sooner, so the backoff keeps growing.
+  let attemptsSinceStableSocket = 0;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retryingReload = false;
   let latestParams: string | URL | undefined;
@@ -400,6 +432,7 @@ export function webSocketResource<T>(
     retryingTarget = undefined;
     reconnecting.set(false);
     attempt.set(0);
+    attemptsSinceStableSocket = 0;
   };
 
   /**
@@ -432,6 +465,14 @@ export function webSocketResource<T>(
       const opened = new WebSocket(to, protocols);
       socket = opened;
       let open = false;
+      // Counts the attempts from 1 again once this socket has stayed open.
+      let stableTimer: ReturnType<typeof setTimeout> | undefined;
+
+      /** Stops waiting for this socket to count as stable. */
+      const clearStableTimer = (): void => {
+        clearTimeout(stableTimer);
+        stableTimer = undefined;
+      };
 
       /** Detaches all socket event handlers so an aborted socket delivers no further events. */
       const detach = (): void => {
@@ -450,6 +491,7 @@ export function webSocketResource<T>(
         } else {
           stopRetrying();
         }
+        clearStableTimer();
         detach();
         if (socket === opened) {
           socket = undefined;
@@ -493,7 +535,7 @@ export function webSocketResource<T>(
        */
       const retryAfter = (close: CloseEvent): boolean => {
         if (!reconnect) return false;
-        const next = attempt() + 1;
+        const next = attemptsSinceStableSocket + 1;
         const delay = guarded(() => when(close)) ? guarded(() => backoff(next)) : undefined;
         if (delay === undefined) {
           stopRetrying();
@@ -509,6 +551,7 @@ export function webSocketResource<T>(
           return false;
         }
         clearTimeout(retry);
+        attemptsSinceStableSocket = next;
         attempt.set(next);
         reconnecting.set(true);
         retry = setTimeout(() => {
@@ -537,6 +580,12 @@ export function webSocketResource<T>(
         reconnecting.set(false);
         attempt.set(0);
         retryingTarget = undefined;
+        if (attemptsSinceStableSocket > 0) {
+          stableTimer = setTimeout(() => {
+            stableTimer = undefined;
+            attemptsSinceStableSocket = 0;
+          }, timerDelay(stableAfter));
+        }
         if (onOpen) {
           guarded(() => {
             onOpen(event);
@@ -558,6 +607,7 @@ export function webSocketResource<T>(
         }
       };
       opened.onclose = (event: CloseEvent) => {
+        clearStableTimer();
         sync();
         // A socket the resource closed itself is no longer its concern.
         if (abortSignal.aborted) return;
