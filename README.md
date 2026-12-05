@@ -72,7 +72,7 @@ The package touches nothing but Angular and the global `WebSocket`, so a platfor
 | Browsers              | Nothing                                                                | The browser tests, against a real WebSocket server: in Chromium on every push, and in WebKit locally                                       |
 | Ionic and Capacitor   | Nothing: the app runs in a WebView, whose `WebSocket` is the browser's | Not run in a Capacitor app; the browser tests pass in Chromium and WebKit, the engines behind Android's and iOS's WebViews                 |
 | NativeScript          | A `WebSocket` polyfill: `@valor/nativescript-websockets`               | A probe app on the iOS Simulator and an Android phone, against a real WebSocket server; see [NativeScript](#nativescript) for what differs |
-| AngularLynx           | Nothing: its apps have a `WebSocket`                                   | Not run from this repository; AngularLynx's documentation says where its `WebSocket` differs                                               |
+| AngularLynx           | Nothing: its apps have a `WebSocket`                                   | A probe app on the Android 17 emulator and the iOS 27 Simulator, against a real WebSocket server; see [AngularLynx](#angularlynx)          |
 | Server-side rendering | Nothing, though a socket is usually unwanted there                     | Rendered with `@angular/platform-server` on Node 24; see [Server-side rendering](#server-side-rendering)                                   |
 | Tests                 | A fake `WebSocket`, or a real server                                   | This package's own tests do both                                                                                                           |
 
@@ -114,9 +114,20 @@ Where the polyfill differs from a browser's `WebSocket`:
 
 [AngularLynx](https://github.com/Blotch-Smart-Frames/AngularLynx) gives the main thread of the apps `ng build --platform` makes a standard `WebSocket`, over a native module of its iOS and Android shells. Its build keeps that module in an app when one of the app's modules names `WebSocket`, which this package's does, so importing `webSocketResource` is enough, and the code is the same as on the web. Where its `WebSocket` differs from a browser's is in AngularLynx's own documentation.
 
+A probe app (`@blotch/angular-lynx` 22.3.5, Lynx 4.1.0, Angular 22.3, this package's 0.3.0, release builds) ran against a real WebSocket server on the Android 17 emulator (API 37, x86_64) and the iOS 27 Simulator, in `Calypsaninc/mobile-proving`. A control build of the same app without this package dropped the socket module; with it, the module was kept, though no code of the app's own named `WebSocket`. On both, the resource opened, and `protocol()` was the subprotocol the server chose; it echoed text through `onMessage`, and binary as an `ArrayBuffer` with `binaryType: 'arraybuffer'` (and as a real `Blob` with the default `'blob'`); it sent a view onto part of a buffer as just those bytes; it gave `onMessage` a burst of 50 messages in order; it passed the server's close codes and reasons (4001, 1000 and 1011) to `reconnect.when`; a refused or failed handshake gave a 1006 close with `''`, as a browser does; and `send()` without a socket threw an `InvalidStateError`. With the app in the background for 30 s and 90 s, the socket stayed open on both, and answered at once on return.
+
+Where it differed, and what the package does about it:
+
+- **A fractional timer delay fires at once.** On AngularLynx 22.3.5, `setTimeout(fn, 750.5)` fires after 0–1 ms, where `setTimeout(fn, 750)` waits 750 ms. `exponentialBackoff()`'s jittered delays are almost always fractions, so with 0.3.0 a server that went away for 20 s got 460 reconnects on Android and 1,180 on iOS. The resource now gives every timer a whole number of milliseconds (rounded up, so it never waits less than `backoff` asked), whatever a `backoff` of your own returns.
+- **A handshake the server never answers.** iOS gave up on one after about 61 s; Android never did, and 0.3.0 stayed `loading` for good. `connectTimeout` (10 s by default) now ends it as a 1006 close, and `reconnect`, if on, takes over.
+- **Auth goes in the URL or a subprotocol.** The native handshake takes no headers. iOS sends the system's cookies with it, and Android sends none, so a cookie can't authorise a socket on Android. Put a token in the URL's query or in a subprotocol, and close with a code of your own when it's refused (see [A socket that closes at once](#reconnecting)).
+- **No `CloseEvent` or `MessageEvent` constructors.** The main thread has the events, but not their constructors. The resource builds none: the close it gives `reconnect.when` for a `connectTimeout` is a plain object with `type`, `code`, `reason` and `wasClean`.
+
+The probe app ran 0.3.0; the fixes above are covered by this package's tests, and haven't yet been run on devices again.
+
 ### Server-side rendering
 
-On the server, the resource opens a socket if the URL gives one and Node has a global `WebSocket` (Node 22 and later; Angular 22 needs Node 22 or later anyway). The render then waits for the socket to open, or to fail, and closes it, with 1000, when the render ends: the HTML shows the resource `resolved`, with `defaultValue`. On Node 20, which Angular 20 and 21 also run on, there's no global `WebSocket`, and the resource is in its `error` state with a `ReferenceError`.
+On the server, the resource opens a socket if the URL gives one and Node has a global `WebSocket` (Node 22 and later; Angular 22 needs Node 22 or later anyway). The render then waits for the socket to open, or to fail (at most `connectTimeout`, 10 s by default), and closes it, with 1000, when the render ends: the HTML shows the resource `resolved`, with `defaultValue`. On Node 20, which Angular 20 and 21 also run on, there's no global `WebSocket`, and the resource is in its `error` state with a `ReferenceError`.
 
 A socket on the server is rarely what a page wants. Return `undefined` from the URL on the server, and the resource stays `idle` there and connects in the browser:
 
@@ -151,7 +162,9 @@ function webSocketResource<T = WebSocketMessageData>(
     reconnect?: {
       backoff?: (attempt: number) => number | undefined; // default: exponentialBackoff()
       when?: (close: CloseEvent) => boolean; // default: any close but a clean 1000
+      stableAfter?: number; // default: 5000 ms
     };
+    connectTimeout?: number | false; // default: 10 000 ms
     protocols?: string | string[];
     binaryType?: 'blob' | 'arraybuffer';
     defaultValue?: T;
@@ -167,16 +180,17 @@ function exponentialBackoff(options?: {
 type WebSocketMessageData = string | ArrayBuffer | Blob;
 ```
 
-| Option         | What it does                                                                                                                                                            |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `parse`        | Turns a message's data into the value, such as `JSON.parse`. One that throws puts the resource in its `error` state until the next message.                             |
-| `onMessage`    | Called with every message's raw data, in order, as each arrives: before `parse` and before `value()` changes, and whether or not `parse` then throws.                   |
-| `onOpen`       | Called each time a socket opens: the first time, and after `reload()`, a new URL or a reconnect. Called once `readyState()` is `OPEN`, before `status()` is `resolved`. |
-| `reconnect`    | Opens the socket again, after `backoff(attempt)` ms, when it closes without the app closing it. Off by default.                                                         |
-| `protocols`    | The subprotocols to ask for, as `new WebSocket()` takes them.                                                                                                           |
-| `binaryType`   | `'blob'`, the default, or `'arraybuffer'`.                                                                                                                              |
-| `defaultValue` | The value before the first message.                                                                                                                                     |
-| `injector`     | The injector whose destruction closes the socket, outside an injection context.                                                                                         |
+| Option           | What it does                                                                                                                                                                                 |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `parse`          | Turns a message's data into the value, such as `JSON.parse`. One that throws puts the resource in its `error` state until the next message.                                                  |
+| `onMessage`      | Called with every message's raw data, in order, as each arrives: before `parse` and before `value()` changes, and whether or not `parse` then throws.                                        |
+| `onOpen`         | Called each time a socket opens: the first time, and after `reload()`, a new URL or a reconnect. Called once `readyState()` is `OPEN`, before `status()` is `resolved`.                      |
+| `reconnect`      | Opens the socket again, after `backoff(attempt)` ms, when it closes without the app closing it. Off by default.                                                                              |
+| `connectTimeout` | How long a socket may take to open, in ms: 10 000 by default, or `false` to wait as long as the platform does. Past it, the socket ends as a 1006 close with the reason `'connect timeout'`. |
+| `protocols`      | The subprotocols to ask for, as `new WebSocket()` takes them.                                                                                                                                |
+| `binaryType`     | `'blob'`, the default, or `'arraybuffer'`.                                                                                                                                                   |
+| `defaultValue`   | The value before the first message.                                                                                                                                                          |
+| `injector`       | The injector whose destruction closes the socket, outside an injection context.                                                                                                              |
 
 What `onMessage`, `onOpen`, `when` and `backoff` throw goes to Angular's `ErrorHandler`; the socket and the resource carry on (a `when` or `backoff` that throws gives up reconnecting).
 
@@ -255,9 +269,11 @@ readonly prices = webSocketResource<Price>('wss://prices.example.com/feed', {
 ```
 
 - **When.** `when(close)` decides, given the `CloseEvent`. By default it's any close but a clean one with code 1000, which is a server saying it's done. A connection that fails before it ever opens counts too.
-- **How long.** `backoff(attempt)` gives the delay in milliseconds before the `attempt`th try since a socket last opened, counting from 1; returning `undefined` gives up, leaving the resource as it would be without `reconnect`. The default, `exponentialBackoff()`, waits between half and all of a ceiling that starts at 1 s and doubles to 30 s; the jitter keeps clients a server dropped together from coming back together. `exponentialBackoff({ initial, max })` tunes it.
-- **The status.** While a reconnect waits, `status()` is `error`, and `error()` is the `WebSocketResourceError` of the close; while it connects again, `status()` is `reloading`. Once a socket opens, it's `resolved` and the count starts again. If `when(close)` returns `false` or `backoff` gives up, a clean close with code `1000` stays `resolved` with the last value, while any other close enters `error` with `WebSocketResourceError`.
+- **How long.** `backoff(attempt)` gives the delay in milliseconds before the `attempt`th try since a socket last stayed open (see below), counting from 1; returning `undefined` gives up, leaving the resource as it would be without `reconnect`. The timer gets it rounded up to a whole millisecond, since some platforms (AngularLynx's) fire a timer with a fractional delay at once, and capped at the longest delay a timer takes. The default, `exponentialBackoff()`, waits between half and all of a ceiling that starts at 1 s and doubles to 30 s; the jitter keeps clients a server dropped together from coming back together. `exponentialBackoff({ initial, max })` tunes it.
+- **A socket that closes at once.** The count starts again from 1 only once a socket has stayed open for `stableAfter` ms, 5000 by default. A socket that closes sooner counts as one more failed attempt, so the backoff keeps growing. That's the usual way a server refuses a stale token: it accepts the handshake and closes at once with a code of its own, since a refused handshake reaches the client only as a 1006 close. Such a close comes within a round trip of the open, and 5 s is far past that. Retrying with the same URL won't fix a stale token, though, so a `when` should usually return `false` for the server's auth codes, and the app should sign in again and set a URL with a new token.
+- **The status.** While a reconnect waits, `status()` is `error`, and `error()` is the `WebSocketResourceError` of the close; while it connects again, `status()` is `reloading`. Once a socket opens, it's `resolved`, `reconnecting()` is `false` and `attempt()` is 0, though the count behind `backoff` carries on until the socket has stayed open for `stableAfter`. If `when(close)` returns `false` or `backoff` gives up, a clean close with code `1000` stays `resolved` with the last value, while any other close enters `error` with `WebSocketResourceError`.
 - **Reconnecting, or disconnected.** `reconnecting()` is `true` from when a retry is scheduled until a socket opens, `backoff` gives up, or the app ends it, and `attempt()` is the retry it's on. Both are `false` and 0 once a socket opens and after giving up, so `reconnecting()` tells an `error` that's being retried from one that isn't.
+- **A handshake that never answers.** A socket that hasn't opened within `connectTimeout` (10 s by default) is closed, and ends as one that failed to connect: `error()` is a `WebSocketResourceError` with 1006 and the reason `'connect timeout'`, and `when` gets a close with that code and reason and `wasClean` `false`, so the default `when` reconnects. Without it, a socket waits as long as the platform does: iOS gives up after about a minute, and Android, and a browser on a half-open network, may wait far longer. `connectTimeout: false` turns it off.
 - **Cancelling.** A new URL, `reload()`, `destroy()` or the destruction of the injector cancels a reconnect that's waiting, and `reconnecting()` is `false` again. There's never more than one socket, or one reconnect waiting, at a time.
 
 A template can show the difference, and offer to try now:
