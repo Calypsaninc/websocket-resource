@@ -105,6 +105,20 @@ class FakeSocket {
   }
 }
 
+/** A fake socket whose `close()` throws while it connects, as some polyfills' may. */
+class CloseThrowsWhileConnectingSocket extends FakeSocket {
+  /**
+   * Throws while connecting; otherwise closes as the fake does.
+   *
+   * @param code - The close code.
+   * @throws An `Error` while the socket is still connecting.
+   */
+  override close(code?: number): void {
+    if (this.readyState === 0) throw new Error('close() while connecting');
+    super.close(code);
+  }
+}
+
 /**
  * Runs the resource's effects and the promises its stream settles: a
  * resource still loading keeps the app from being stable, so this doesn't
@@ -210,8 +224,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.useRealTimers();
+  // Spies first: restoring one set on a fake timer after useRealTimers()
+  // would put the fake back.
   vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -1304,14 +1320,62 @@ describe('connectTimeout', () => {
     expect(fails.error()).toEqual(new WebSocketResourceError(1006, 'refused'));
 
     const room = signal('a');
-    const moved = create(() => `wss://example.com/${room()}`, { connectTimeout: 2000 });
+    const moved = create(() => `wss://example.com/${room()}`, {
+      connectTimeout: 2000,
+      reconnect: { backoff: () => 100 },
+    });
     await settle();
     await wait(1000);
     room.set('b');
     await settle();
-    await wait(1500);
+    // Just past the old socket's timeout, before any retry it might have
+    // scheduled could fire: only the new socket's timer is left.
+    await wait(1050);
+    expect(vi.getTimerCount()).toBe(1);
     expect(moved.status()).toBe('loading');
+    expect(moved.reconnecting()).toBe(false);
     expect(latest().url).toBe('wss://example.com/b');
+  });
+
+  it('ends a timed-out socket and reconnects even when its close() throws while connecting', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('WebSocket', CloseThrowsWhileConnectingSocket);
+    const handled = handleErrors();
+    const feed = create('wss://example.com/feed', {
+      connectTimeout: 2000,
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    await wait(2000);
+    expect(feed.status()).toBe('error');
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(feed.readyState()).toBe(3);
+    expect(feed.reconnecting()).toBe(true);
+    expect(handled).toEqual([new Error('close() while connecting')]);
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(2);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it('gives what close() throws, as the app closes a connecting socket, to the ErrorHandler', async () => {
+    vi.stubGlobal('WebSocket', CloseThrowsWhileConnectingSocket);
+    const handled = handleErrors();
+    const room = signal('a');
+    const moved = create(() => `wss://example.com/${room()}`);
+    await settle();
+    room.set('b');
+    await settle();
+    expect(latest().url).toBe('wss://example.com/b');
+    expect(moved.status()).toBe('loading');
+    moved.destroy();
+    await settle();
+    expect(handled).toEqual([
+      new Error('close() while connecting'),
+      new Error('close() while connecting'),
+    ]);
+    expect(moved.readyState()).toBe(3);
   });
 
   it('ignores what a socket it timed out does after', async () => {

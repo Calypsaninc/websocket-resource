@@ -109,6 +109,8 @@ export interface WebSocketReconnectOptions {
    * count from 1 again: 5000 by default. A socket that closes sooner, as
    * when a server accepts the handshake and then closes at once for a stale
    * token, counts as one more failed attempt, so the backoff keeps growing.
+   * `0` comes close to counting from 1 again as soon as a socket opens; a
+   * close in the same tick as the open still counts.
    */
   readonly stableAfter?: number;
 }
@@ -524,6 +526,21 @@ export function webSocketResource<T>(
         stableTimer = undefined;
       };
 
+      /**
+       * Closes this socket with 1000 unless it's already closing, giving
+       * what `close()` throws to Angular's `ErrorHandler`: some polyfills'
+       * may throw for a socket that's still connecting, and the resource
+       * is done with the socket either way.
+       */
+      const closeAbandoned = (): void => {
+        if (opened.readyState >= CLOSING) return;
+        try {
+          opened.close(NORMAL_CLOSURE);
+        } catch (thrown) {
+          errorHandler.handleError(thrown);
+        }
+      };
+
       /** Detaches all socket event handlers so an aborted socket delivers no further events. */
       const detach = (): void => {
         opened.onopen = null;
@@ -548,9 +565,7 @@ export function webSocketResource<T>(
           readyState.set(CLOSED);
           protocol.set('');
         }
-        if (opened.readyState < CLOSING) {
-          opened.close(NORMAL_CLOSURE);
-        }
+        closeAbandoned();
       });
 
       if (binaryType) {
@@ -558,9 +573,7 @@ export function webSocketResource<T>(
           opened.binaryType = binaryType;
         } catch (thrown) {
           detach();
-          if (opened.readyState < CLOSING) {
-            opened.close(NORMAL_CLOSURE);
-          }
+          closeAbandoned();
           if (socket === opened) {
             socket = undefined;
             readyState.set(CLOSED);
@@ -694,10 +707,8 @@ export function webSocketResource<T>(
         connectTimer = setTimeout(() => {
           connectTimer = undefined;
           // The socket is abandoned: nothing it does after is the resource's.
+          // The resource settles first, so the outcome never rests on close().
           detach();
-          if (opened.readyState < CLOSING) {
-            opened.close(NORMAL_CLOSURE);
-          }
           if (socket === opened) readyState.set(CLOSED);
           // CloseEvent has no constructor on some platforms, such as Lynx's
           // main thread, so the close is an object with its fields.
@@ -707,6 +718,7 @@ export function webSocketResource<T>(
             reason: CONNECT_TIMEOUT_REASON,
             wasClean: false,
           } as CloseEvent);
+          closeAbandoned();
         }, timerDelay(connectTimeout));
       }
     });
