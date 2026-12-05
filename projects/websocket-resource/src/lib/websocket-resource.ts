@@ -171,6 +171,29 @@ const DEFAULT_INITIAL_DELAY = 1000;
 /** The longest delay before any reconnect, by default, in milliseconds. */
 const DEFAULT_MAX_DELAY = 30_000;
 
+/**
+ * The longest delay a timer takes, in milliseconds: every platform fires a
+ * timer with a longer one at once, as its delay overflows a signed 32-bit
+ * integer.
+ */
+const MAX_TIMER_DELAY = 2_147_483_647;
+
+/**
+ * Turns a delay into one every platform's `setTimeout` waits for: rounded up
+ * to a whole number of milliseconds, and no longer than a timer takes.
+ *
+ * @remarks
+ * AngularLynx's timers fire at once for a fractional delay (750.5 ms fires
+ * after 0–1 ms, where 750 waits 750), and every platform fires at once for a
+ * delay past {@link MAX_TIMER_DELAY}. Rounding up never waits less than was
+ * asked.
+ *
+ * @param milliseconds - The delay, a non-negative finite number.
+ * @returns The delay to give the timer.
+ */
+const timerDelay = (milliseconds: number): number =>
+  Math.min(Math.ceil(milliseconds), MAX_TIMER_DELAY);
+
 /** What {@link exponentialBackoff} takes. */
 export interface ExponentialBackoffOptions {
   /** The longest delay before the first attempt, in milliseconds: 1000 by default. */
@@ -500,7 +523,7 @@ export function webSocketResource<T>(
           } else {
             stopRetrying();
           }
-        }, delay);
+        }, timerDelay(delay));
         return true;
       };
 

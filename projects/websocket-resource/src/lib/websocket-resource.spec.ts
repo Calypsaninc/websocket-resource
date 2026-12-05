@@ -157,6 +157,40 @@ const latest = (): FakeSocket => {
   return socket;
 };
 
+/** The longest delay a timer takes: a longer one overflows, and fires at once. */
+const MAX_TIMER_DELAY = 2_147_483_647;
+
+/**
+ * Records the delay of every timer set from now on, and still sets it.
+ *
+ * @returns The delays, in the order the timers were set.
+ */
+const recordTimerDelays = (): (number | undefined)[] => {
+  const delays: (number | undefined)[] = [];
+  const setTimer = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation((handler: () => void, delay?: number) => {
+    delays.push(delay);
+    return setTimer(handler, delay);
+  });
+  return delays;
+};
+
+/**
+ * Asserts that every delay is a whole number of milliseconds a timer can
+ * take: Lynx fires a timer with a fractional delay at once, and every
+ * platform fires one past the timer range at once.
+ *
+ * @param delays - The delays.
+ */
+const expectTimerSafe = (delays: readonly (number | undefined)[]): void => {
+  expect(
+    delays.filter(
+      (delay) =>
+        !Number.isInteger(delay ?? 0) || (delay ?? 0) < 0 || (delay ?? 0) > MAX_TIMER_DELAY,
+    ),
+  ).toEqual([]);
+};
+
 /**
  * Makes a resource in the test's injection context.
  *
@@ -1073,6 +1107,50 @@ describe('webSocketResource', () => {
     expect(chat.readyState()).toBe(3);
     expect(chat.status()).toBe('error');
     expect(chat.error()?.message).toBe('unsupported binaryType');
+  });
+});
+
+describe('timer delays', () => {
+  it('rounds a fractional backoff up to whole milliseconds, which Lynx would fire at once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const delays = recordTimerDelays();
+    create('wss://example.com/chat', { reconnect: { backoff: () => 750.25 } });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    expect(delays).toContain(751);
+    expectTimerSafe(delays);
+    await wait(750);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    await wait(1);
+    expect(FakeSocket.sockets).toHaveLength(2);
+  });
+
+  it("rounds exponentialBackoff()'s jittered delays up to whole milliseconds", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.spyOn(Math, 'random').mockReturnValue(0.123);
+    const delays = recordTimerDelays();
+    create('wss://example.com/chat', { reconnect: {} });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    // 500 + 0.123 * 500 = 561.5
+    expect(delays).toContain(562);
+    expectTimerSafe(delays);
+  });
+
+  it('caps a backoff past the timer range at its longest delay, rather than firing at once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const delays = recordTimerDelays();
+    const chat = create('wss://example.com/chat', { reconnect: { backoff: () => 2 ** 40 } });
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    expect(delays).toContain(MAX_TIMER_DELAY);
+    expectTimerSafe(delays);
+    await wait(60_000);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(chat.reconnecting()).toBe(true);
   });
 });
 
