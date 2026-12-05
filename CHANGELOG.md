@@ -2,7 +2,7 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.4.0 (2026-12-05)
 
 Fixes from running the package on devices with AngularLynx (`Calypsaninc/mobile-proving`).
 
