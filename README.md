@@ -366,34 +366,33 @@ export class LiveRoom {
 - **When it fails.** What it throws, or rejects with, is `error()`, and counts as a failed attempt: `reconnect` retries it after `backoff(attempt)`, as for a socket that failed to connect, since a ticket fetch on a flaky network fails as often as the socket does. `reconnect.when` isn't asked: it judges closes, and there was none. Without `reconnect`, the resource stays in its `error` state until `reload()` or a new URL.
 - **Stopping.** Some failures won't get better by retrying, such as a session that has closed. Throw a `StopConnectingError` for those, with the error that said so as its cause: the resource enters its `error` state with it, `reconnecting()` is `false`, and nothing connects until the URL changes or `reload()` is called. Its message says that, and why: `beforeConnect stopped connecting: This session has been closed. The resource connects again when its URL changes or reload() is called.`
 
-#### With better-auth-native (planned)
+#### With better-auth-native
 
-**This wiring is planned, not yet usable:** `ticket()`, `injectLynxAuthorization()` and better-auth-angular's `/lynx` entry point haven't been released yet. It shows how the pieces are meant to fit once they are.
-
-better-auth-native is to issue one-time socket tickets: `ticket({ signal })` answers `{ ticket, expiresAt }` from `POST /native/ticket`, good for about 30 seconds and one handshake, sent as `?ticket=`. Signed out, `ticket()` rejects with `SessionClosedError`; offline, with a transport error. The first should stop the socket, and the second be retried:
+better-auth-native (0.3.0 and later) issues one-time socket tickets: `ticket({ signal })` answers `{ ticket, expiresAt }` from `POST /native/ticket`, good for 30 seconds and one handshake, sent as `?ticket=`. It rejects with `SessionClosedError` only when the session is over (signed out, or closed), and with a `TicketError` (offline, rate limited, refused) or another error for everything else. The first should stop the socket, and the rest be retried. Here `NATIVE_CREDENTIALS` stands for however your app provides its `NativeCredentials` (or a signed-in `Session`, which has the same `ticket()`):
 
 ```ts
-import { Injectable, signal } from '@angular/core';
-import { SessionClosedError } from '@calypsaninc/better-auth-native-client';
-import { injectLynxAuthorization } from '@calypsaninc/better-auth-angular/lynx';
+import { Injectable, InjectionToken, inject, signal } from '@angular/core';
+import { NativeCredentials, SessionClosedError } from '@calypsaninc/better-auth-native-client';
 import { StopConnectingError, webSocketResource } from '@calypsan/websocket-resource';
+
+export const NATIVE_CREDENTIALS = new InjectionToken<NativeCredentials>('NativeCredentials');
 
 @Injectable({ providedIn: 'root' })
 export class LiveRoom {
-  private readonly auth = injectLynxAuthorization();
+  private readonly credentials = inject(NATIVE_CREDENTIALS);
   readonly room = signal('general');
 
   readonly socket = webSocketResource(() => `wss://api.example.com/live/${this.room()}`, {
     beforeConnect: async ({ url, signal }) => {
       try {
-        const { ticket } = await this.auth.ticket({
+        const { ticket } = await this.credentials.ticket({
           signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
         });
         const withTicket = new URL(url);
         withTicket.searchParams.set('ticket', ticket);
         return { url: withTicket };
       } catch (error) {
-        // Signed out: stop until the app reloads or changes the URL.
+        // Signed out, or the session closed: stop until the app reloads or changes the URL.
         if (error instanceof SessionClosedError) throw new StopConnectingError(error);
         throw error; // offline, say: retried with the backoff
       }
@@ -403,7 +402,7 @@ export class LiveRoom {
 }
 ```
 
-A URL that turns `undefined` when the user signs out stops the socket too; the `StopConnectingError` covers a session that closes while a connect is under way, before the URL has changed. A ticket ends up in server and proxy access logs, which is harmless once it's used up.
+A URL that turns `undefined` when the user signs out stops the socket too; the `StopConnectingError` covers a session that closes while a connect is under way, before the URL has changed. A ticket ends up in server and proxy access logs, which is harmless once it's used up. In a browser, Better Auth's client asks for one with `native.ticket()` through `nativeClient()`. With better-auth-angular on AngularLynx, `injectLynxAuthorization().ticket()` is planned to do the same once its `/lynx` entry point ships.
 
 #### A token in a subprotocol
 
