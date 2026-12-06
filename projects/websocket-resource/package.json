@@ -1,6 +1,6 @@
 {
   "name": "@calypsan/websocket-resource",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A WebSocket as an Angular resource: signals, no RxJS, wherever Angular has a WebSocket",
   "keywords": [
     "angular",

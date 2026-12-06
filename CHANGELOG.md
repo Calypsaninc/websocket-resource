@@ -2,7 +2,9 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 0.5.0 (2026-12-06)
+
+Authorise each connect, and keep a handshake that completed while iOS froze the app.
 
 - `beforeConnect({ url, attempt, lastClose, signal })`: an option called, and awaited, before every socket (the first, and each after `reload()`, a new URL or a reconnect), returning `{ url?, protocols? }` for that socket only. It's how a short-lived credential, such as a one-time ticket in the query, reaches every connect without a reactive URL, which would close a healthy socket whenever the credential changed and reuse a stale one on retry. It runs untracked, while `status()` is `loading` and before `connectTimeout` starts. A new URL or `destroy()` aborts `signal`, and what the hook returns or throws after that opens no socket. What it throws is `error()`, and a failed attempt that `reconnect` retries with its backoff (`reconnect.when`, which judges closes, isn't asked). It's never called while the URL is `undefined`. `reload()` while the hook runs abandons it, even if it never settles, aborts its `signal` and asks again from attempt 0 (`reload()` still does nothing while a socket connects). The hook's `signal` is also aborted once the hook fails or stops. A retry after a failed hook keeps the close before it as `lastClose`. A URL or subprotocol from the hook that `new WebSocket()` refuses, such as a token with base64 padding, is a failed attempt like any other. The README's new "Authorising each connect" section has worked examples, including the planned wiring for better-auth-native's one-time tickets.
 - **Fix:** A retry whose socket refuses `binaryType` now stops reconnecting, rather than staying `reconnecting()` with nothing scheduled.
