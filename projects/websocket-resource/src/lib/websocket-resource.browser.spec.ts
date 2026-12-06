@@ -316,4 +316,38 @@ describe('webSocketResource in a browser', () => {
     expect(opened).toHaveLength(3);
     expect(refused.error()).toEqual(new WebSocketResourceError(4001, 'unauthorized'));
   });
+
+  it('retries a ticket the server refuses with a 401 with a fresh one from beforeConnect', async () => {
+    const tickets = ['stale', `fresh-${crypto.randomUUID()}`];
+    const live = create(`${origin}/tickets`, {
+      beforeConnect: ({ url }) => {
+        const next = new URL(url);
+        next.searchParams.set('ticket', tickets.shift() ?? 'none left');
+        return { url: next };
+      },
+      reconnect: { backoff: () => 20 },
+    });
+    await until(() => {
+      expect(live.status()).toBe('resolved');
+    });
+    expect(opened).toHaveLength(2);
+    expect((await socketAt(0).closed).code).toBe(1006);
+    live.send('hello');
+    await until(() => {
+      expect(live.value()).toBe('hello');
+    });
+  });
+
+  it('never opens a socket with a ticket used before', async () => {
+    const ticket = `fresh-${crypto.randomUUID()}`;
+    const first = create(`${origin}/tickets?ticket=${ticket}`);
+    await until(() => {
+      expect(first.status()).toBe('resolved');
+    });
+    const again = create(`${origin}/tickets?ticket=${ticket}`);
+    await until(() => {
+      expect(again.status()).toBe('error');
+    });
+    expect(again.error()).toEqual(new WebSocketResourceError(1006, ''));
+  });
 });

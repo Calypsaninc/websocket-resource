@@ -14,6 +14,9 @@ import type {} from './provided-context';
  *   network doesn't.
  * - `/unauthorized` accepts the handshake, then closes at once with 4001, as
  *   a server refusing a stale token does.
+ * - `/tickets?ticket=<ticket>` takes each ticket that starts with `fresh-`
+ *   once, as better-auth-native's one-time socket tickets are taken, and
+ *   refuses the handshake with a 401 for any other, or one used before.
  * - `close <code> <reason>` closes the socket with that code and reason.
  * - `drop` ends the TCP connection without the closing handshake.
  * - Each socket is first sent the subprotocol it agreed, as `protocol:<name>`,
@@ -25,6 +28,8 @@ import type {} from './provided-context';
 export default async function startEchoServer(project: TestProject): Promise<() => Promise<void>> {
   // The connections of the handshakes `/stall` holds, ended when it stops.
   const stalled = new Set<Socket>();
+  // The tickets `/tickets` has taken, each good for one handshake.
+  const usedTickets = new Set<string>();
   const server = new WebSocketServer({
     host: '127.0.0.1',
     port: 0,
@@ -33,8 +38,19 @@ export default async function startEchoServer(project: TestProject): Promise<() 
         stalled.add(req.socket);
         return;
       }
-      if (req.url === '/refuse') done(false, 403);
-      else done(true);
+      if (req.url === '/refuse') {
+        done(false, 403);
+        return;
+      }
+      const { pathname, searchParams } = new URL(req.url ?? '/', 'ws://localhost');
+      if (pathname === '/tickets') {
+        const ticket = searchParams.get('ticket') ?? '';
+        const valid = ticket.startsWith('fresh-') && !usedTickets.has(ticket);
+        usedTickets.add(ticket);
+        done(valid, valid ? undefined : 401);
+        return;
+      }
+      done(true);
     },
   });
   await new Promise<void>((resolve) => server.once('listening', resolve));

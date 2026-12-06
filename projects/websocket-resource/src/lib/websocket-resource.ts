@@ -23,10 +23,105 @@ export type WebSocketSendData = Parameters<WebSocket['send']>[0];
  */
 export type WebSocketResourceUrl = string | URL | (() => string | URL | undefined);
 
+/** What {@link WebSocketResourceOptions.beforeConnect} is given before each socket. */
+export interface WebSocketConnectContext {
+  /** The URL the resource's URL gave: which socket, not how it's authorised. */
+  readonly url: string | URL;
+  /**
+   * The retry this connect is, as `attempt()` reads: 0 for a first
+   * connect, `reload()` or a new URL, and `n` for the `n`th retry.
+   */
+  readonly attempt: number;
+  /**
+   * The close that ended the socket before this retry, such as a server's
+   * 4001 for a stale credential, or a 1006 for a refused handshake. It's
+   * `undefined` for a first connect, `reload()` or a new URL, and for a
+   * retry after `beforeConnect` itself failed, since no socket closed.
+   */
+  readonly lastClose: CloseEvent | undefined;
+  /**
+   * Aborted when the app no longer wants this connect: a new URL, or
+   * `destroy()` (`reload()` does nothing while the resource is connecting).
+   * Pass it to a fetch to cancel it; what the hook returns or throws after
+   * it's aborted is ignored.
+   */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Where {@link WebSocketResourceOptions.beforeConnect} says to connect, for
+ * one socket only.
+ */
+export interface WebSocketConnectTarget {
+  /** The URL to open, such as the resource's URL with a ticket added; the resource's URL by default. */
+  readonly url?: string | URL;
+  /** The subprotocols to ask for; the `protocols` option by default. */
+  readonly protocols?: string | string[];
+}
+
+/**
+ * Thrown by {@link WebSocketResourceOptions.beforeConnect} to stop
+ * connecting, rather than fail one attempt: the resource enters its `error`
+ * state with it, and doesn't reconnect, until its URL changes or `reload()`
+ * is called. Anything else `beforeConnect` throws is a failed attempt, which
+ * `reconnect` retries.
+ *
+ * @example
+ * ```ts
+ * beforeConnect: async ({ url, signal }) => {
+ *   try {
+ *     return { url: withTicket(url, await auth.ticket({ signal })) };
+ *   } catch (error) {
+ *     if (error instanceof SessionClosedError) throw new StopConnectingError(error);
+ *     throw error; // offline, say: retried with the backoff
+ *   }
+ * },
+ * ```
+ */
+export class StopConnectingError extends Error {
+  /**
+   * Makes the error that stops connecting.
+   *
+   * @param cause - Why, such as the error that said the session closed:
+   *   it's kept as `cause`, and its message (or the text, for a string) is
+   *   added to this one's.
+   */
+  constructor(cause?: unknown) {
+    const reason =
+      cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : undefined;
+    // Without the reason's own full stop, as this message goes on after it.
+    const why = reason ? `: ${reason.replace(/\.$/, '')}` : '';
+    super(
+      `beforeConnect stopped connecting${why}. The resource connects again when its URL changes or reload() is called.`,
+      { cause },
+    );
+    this.name = 'StopConnectingError';
+  }
+}
+
 /** What {@link webSocketResource} takes besides its URL. */
 export interface WebSocketResourceOptions<T> {
   /** The subprotocols to ask the server for, as `new WebSocket()` takes them. */
   readonly protocols?: string | string[];
+  /**
+   * Called before every socket, and awaited: the first, and each after
+   * `reload()`, a new URL or a reconnect. It returns the URL and
+   * subprotocols for that socket only, which is how a short-lived
+   * credential, such as a one-time ticket in the query, reaches each
+   * connect without a reactive URL that would reconnect a healthy socket
+   * whenever the credential changes. It runs untracked, so signals it reads
+   * don't reconnect anything.
+   *
+   * While it runs, `status()` is `loading` (or `reloading`), there's no
+   * socket, and `connectTimeout` hasn't started. What it throws, or rejects
+   * with, is the resource's `error()`, and counts as a failed attempt, which
+   * `reconnect` retries with its backoff (`reconnect.when` isn't asked: it
+   * judges closes); a {@link StopConnectingError} stops connecting instead.
+   * It's never called while the URL is `undefined`.
+   */
+  readonly beforeConnect?: (
+    context: WebSocketConnectContext,
+  ) => WebSocketConnectTarget | PromiseLike<WebSocketConnectTarget>;
   /**
    * What a binary message's data is: `'arraybuffer'`, or `'blob'`, the
    * default, as on a `WebSocket`.
@@ -449,6 +544,7 @@ export function webSocketResource<T>(
     parse,
     onMessage,
     onOpen,
+    beforeConnect,
     reconnect,
     connectTimeout = DEFAULT_CONNECT_TIMEOUT,
     defaultValue,
@@ -487,6 +583,8 @@ export function webSocketResource<T>(
   let latestParams: string | URL | undefined;
   let retryingTarget: string | URL | undefined;
   let destroyed = false;
+  // The close that led to the retry waiting or connecting, for beforeConnect.
+  let lastCloseBeforeRetry: CloseEvent | undefined;
 
   /**
    * Calls one of the caller's callbacks, giving what it throws to Angular's
@@ -513,6 +611,70 @@ export function webSocketResource<T>(
     reconnecting.set(false);
     attempt.set(0);
     attemptsSinceStableSocket = 0;
+    lastCloseBeforeRetry = undefined;
+  };
+
+  /**
+   * Waits to connect again after a failed attempt, when `reconnect` says to:
+   * after `close`, when `when` says so, or after `beforeConnect` failed.
+   *
+   * @param target - The resource's URL the attempt was for, which the retry
+   *   reconnects to unless the app changes it meanwhile.
+   * @param close - The close the app didn't cause, or `undefined` when
+   *   `beforeConnect` failed, which is retried without asking `when`.
+   * @returns Whether a reconnect is waiting.
+   */
+  const retryAfter = (target: string | URL, close?: CloseEvent): boolean => {
+    if (!reconnect) return false;
+    const next = attemptsSinceStableSocket + 1;
+    const wanted = close === undefined || guarded(() => when(close));
+    const delay = wanted ? guarded(() => backoff(next)) : undefined;
+    if (delay === undefined) {
+      stopRetrying();
+      return false;
+    }
+    if (!Number.isFinite(delay) || delay < 0) {
+      errorHandler.handleError(
+        new RangeError(
+          `backoff must return a non-negative finite number of milliseconds, not ${String(delay)}.`,
+        ),
+      );
+      stopRetrying();
+      return false;
+    }
+    clearTimeout(retry);
+    attemptsSinceStableSocket = next;
+    attempt.set(next);
+    reconnecting.set(true);
+    lastCloseBeforeRetry = close;
+    retry = setTimeout(() => {
+      retry = undefined;
+      if (destroyed) {
+        stopRetrying();
+        return;
+      }
+      retryingTarget = target;
+      if (originalReload()) {
+        retryingReload = true;
+      } else {
+        stopRetrying();
+      }
+    }, timerDelay(delay));
+    return true;
+  };
+
+  /**
+   * Ends an attempt the app cancelled with a new URL, `reload()` or
+   * `destroy()`: stops reconnecting, unless the abort is the resource's own
+   * reload() for a retry on the same URL.
+   */
+  const cancelAttempt = (): void => {
+    if (retryingReload && !destroyed && Object.is(latestParams, retryingTarget)) {
+      retryingReload = false;
+      retryingTarget = undefined;
+    } else {
+      stopRetrying();
+    }
   };
 
   /**
@@ -526,23 +688,27 @@ export function webSocketResource<T>(
   const read = (data: WebSocketMessageData): T => (parse ? parse(data) : (data as T));
 
   /**
-   * Opens a socket to `url` for the resource's stream, which settles once
-   * the socket opens or closes, and then holds each message.
+   * Opens a socket for the resource's stream, which settles once the socket
+   * opens or closes, and then holds each message.
    *
-   * @param to - The URL.
+   * @param target - The resource's URL, which a retry reconnects to.
+   * @param to - The URL to open: `target`, or what `beforeConnect` gave.
+   * @param socketProtocols - The subprotocols to ask for.
    * @param abortSignal - The resource's signal, aborted for a new URL,
    *   `reload()` or `destroy()`, which closes the socket.
    * @returns The stream, once the socket opens or closes cleanly first.
    */
   const connect = (
+    target: string | URL,
     to: string | URL,
+    socketProtocols: string | string[] | undefined,
     abortSignal: AbortSignal,
   ): Promise<Signal<ResourceStreamItem<T | undefined>>> =>
     new Promise((resolve, reject) => {
       const value: WritableSignal<ResourceStreamItem<T | undefined>> = signal({
         value: defaultValue,
       });
-      const opened = new WebSocket(to, protocols);
+      const opened = new WebSocket(to, socketProtocols);
       socket = opened;
       let open = false;
       // Ends this socket if it hasn't opened within connectTimeout.
@@ -581,15 +747,8 @@ export function webSocketResource<T>(
       };
 
       // A new URL, reload() or destroy() closes this socket, before the
-      // next one, if any, is opened, and stops reconnecting, unless it's
-      // the resource's own reload() for a retry on the same URL.
+      // next one, if any, is opened (cancelAttempt() has seen to retrying).
       abortSignal.addEventListener('abort', () => {
-        if (retryingReload && !destroyed && Object.is(latestParams, retryingTarget)) {
-          retryingReload = false;
-          retryingTarget = undefined;
-        } else {
-          stopRetrying();
-        }
         clearTimers();
         detach();
         if (socket === opened) {
@@ -621,49 +780,6 @@ export function webSocketResource<T>(
         if (socket === opened) readyState.set(opened.readyState);
       };
       sync();
-
-      /**
-       * Waits to connect again after `close`, when `reconnect` says to.
-       *
-       * @param close - The close the app didn't cause.
-       * @returns Whether a reconnect is waiting.
-       */
-      const retryAfter = (close: CloseEvent): boolean => {
-        if (!reconnect) return false;
-        const next = attemptsSinceStableSocket + 1;
-        const delay = guarded(() => when(close)) ? guarded(() => backoff(next)) : undefined;
-        if (delay === undefined) {
-          stopRetrying();
-          return false;
-        }
-        if (!Number.isFinite(delay) || delay < 0) {
-          errorHandler.handleError(
-            new RangeError(
-              `backoff must return a non-negative finite number of milliseconds, not ${String(delay)}.`,
-            ),
-          );
-          stopRetrying();
-          return false;
-        }
-        clearTimeout(retry);
-        attemptsSinceStableSocket = next;
-        attempt.set(next);
-        reconnecting.set(true);
-        retry = setTimeout(() => {
-          retry = undefined;
-          if (destroyed) {
-            stopRetrying();
-            return;
-          }
-          retryingTarget = to;
-          if (originalReload()) {
-            retryingReload = true;
-          } else {
-            stopRetrying();
-          }
-        }, timerDelay(delay));
-        return true;
-      };
 
       opened.onopen = (event: Event) => {
         if (abortSignal.aborted) return;
@@ -716,7 +832,7 @@ export function webSocketResource<T>(
           protocol.set('');
         }
         // While a reconnect waits, the resource is in its error state.
-        const retrying = retryAfter(event);
+        const retrying = retryAfter(target, event);
         if (!retrying && event.wasClean && event.code === NORMAL_CLOSURE) {
           // A socket the server closed normally (code 1000) keeps its last value.
           if (!open) resolve(value);
@@ -771,6 +887,41 @@ export function webSocketResource<T>(
       if (connectTimeout !== false) endUnlessOpenWithin(connectTimeout);
     });
 
+  /**
+   * Asks `beforeConnect` where to connect, then opens that socket. What it
+   * throws fails the attempt, which `reconnect` retries, unless it's a
+   * {@link StopConnectingError}; what it returns or throws once the app has
+   * cancelled the attempt opens nothing and retries nothing.
+   *
+   * @param hook - The `beforeConnect` option.
+   * @param target - The resource's URL.
+   * @param abortSignal - The resource's signal for this attempt.
+   * @returns The stream, once the socket opens or closes cleanly first.
+   */
+  const connectAfter = async (
+    hook: NonNullable<WebSocketResourceOptions<T>['beforeConnect']>,
+    target: string | URL,
+    abortSignal: AbortSignal,
+  ): Promise<Signal<ResourceStreamItem<T | undefined>>> => {
+    let answer: WebSocketConnectTarget;
+    try {
+      answer = await hook({
+        url: target,
+        attempt: attempt(),
+        lastClose: lastCloseBeforeRetry,
+        signal: abortSignal,
+      });
+    } catch (thrown) {
+      // Angular drops what a cancelled attempt's stream settles with.
+      if (abortSignal.aborted) throw thrown;
+      if (thrown instanceof StopConnectingError) stopRetrying();
+      else retryAfter(target);
+      throw asError(thrown);
+    }
+    if (abortSignal.aborted) throw abortSignal.reason;
+    return connect(target, answer.url ?? target, answer.protocols ?? protocols, abortSignal);
+  };
+
   const ref = resource<T | undefined, string | URL | undefined>({
     params: () => {
       const next = typeof url === 'function' ? url() : url;
@@ -779,7 +930,12 @@ export function webSocketResource<T>(
     },
     defaultValue,
     ...(injector ? { injector } : {}),
-    stream: ({ params, abortSignal }) => connect(params, abortSignal),
+    stream: ({ params, abortSignal }) => {
+      abortSignal.addEventListener('abort', cancelAttempt);
+      return beforeConnect
+        ? connectAfter(beforeConnect, params, abortSignal)
+        : connect(params, params, protocols, abortSignal);
+    },
   });
   // Read once the resource exists, so the injection-context check is
   // resource()'s own; no socket opens, and no callback runs, before then.

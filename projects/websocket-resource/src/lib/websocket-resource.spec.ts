@@ -10,8 +10,11 @@ import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   exponentialBackoff,
+  StopConnectingError,
   webSocketResource,
   WebSocketResourceError,
+  type WebSocketConnectContext,
+  type WebSocketConnectTarget,
   type WebSocketResourceOptions,
   type WebSocketResourceUrl,
 } from './websocket-resource';
@@ -1537,6 +1540,536 @@ describe('connectTimeout across a frozen JS thread (iOS suspending the app)', ()
     await wait(10_000);
     expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
     expect(latest().closedWith).toBe(1000);
+  });
+});
+
+/** A promise and the functions that settle it, for a hook the test answers. */
+interface Deferred<T> {
+  readonly promise: Promise<T>;
+  /**
+   * Fulfils the promise.
+   *
+   * @param value - With what.
+   */
+  resolve(value: T): void;
+  /**
+   * Rejects the promise.
+   *
+   * @param reason - With what.
+   */
+  reject(reason: unknown): void;
+}
+
+/**
+ * Makes a promise the test settles.
+ *
+ * @returns It, with its resolve and reject.
+ */
+const deferred = <T>(): Deferred<T> => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((settleWith, failWith) => {
+    resolve = settleWith;
+    reject = failWith;
+  });
+  return { promise, resolve, reject };
+};
+
+/** What a test keeps of each context `beforeConnect` was given. */
+interface SeenContext {
+  readonly url: string;
+  readonly attempt: number;
+  readonly lastClose: { code: number; reason: string } | undefined;
+}
+
+/**
+ * Keeps the parts of a context a test compares.
+ *
+ * @param context - The context.
+ * @returns Its URL, attempt and last close.
+ */
+const seen = (context: WebSocketConnectContext): SeenContext => ({
+  url: String(context.url),
+  attempt: context.attempt,
+  lastClose: context.lastClose
+    ? { code: context.lastClose.code, reason: context.lastClose.reason }
+    : undefined,
+});
+
+/**
+ * Adds a one-time ticket to a URL's query, as better-auth-native's sockets
+ * take it.
+ *
+ * @param url - The URL.
+ * @param ticket - The ticket.
+ * @returns The URL with `?ticket=`.
+ */
+const withTicket = (url: string | URL, ticket: string): string => {
+  const next = new URL(url);
+  next.searchParams.set('ticket', ticket);
+  return next.href;
+};
+
+/** The error better-auth-native's `ticket()` rejects with once signed out. */
+class SessionClosedError extends Error {
+  override readonly name = 'SessionClosedError';
+
+  /** Makes it, with better-auth-native's message. */
+  constructor() {
+    super('This session has been closed.');
+  }
+}
+
+describe('beforeConnect', () => {
+  it('connects to the URL and protocols it returns, and makes no socket until it settles', async () => {
+    const answer = deferred<WebSocketConnectTarget>();
+    const feed = create('wss://example.com/live', {
+      protocols: ['app.v1'],
+      beforeConnect: () => answer.promise,
+    });
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(0);
+    expect(feed.status()).toBe('loading');
+    expect(feed.readyState()).toBe(3);
+    expect(() => {
+      feed.send('early');
+    }).toThrow(expect.objectContaining({ name: 'InvalidStateError' }));
+    answer.resolve({ url: 'wss://example.com/live?ticket=t1', protocols: ['app.v2'] });
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(latest().url).toBe('wss://example.com/live?ticket=t1');
+    expect(latest().protocols).toEqual(['app.v2']);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it("uses the resource's own URL and protocols for what it leaves out, and may answer synchronously", async () => {
+    create('wss://example.com/a', { protocols: ['app.v1'], beforeConnect: () => ({}) });
+    await settle();
+    expect(latest().url).toBe('wss://example.com/a');
+    expect(latest().protocols).toEqual(['app.v1']);
+
+    create('wss://example.com/b', {
+      protocols: ['app.v1'],
+      beforeConnect: ({ url }) => ({ url: withTicket(url, 't') }),
+    });
+    await settle();
+    expect(latest().url).toBe('wss://example.com/b?ticket=t');
+    expect(latest().protocols).toEqual(['app.v1']);
+  });
+
+  it('is given the reactive URL, the attempt, and the close that led to a retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const contexts: SeenContext[] = [];
+    const room = signal('general');
+    const feed = create(() => `wss://example.com/rooms/${room()}`, {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        return { url: withTicket(context.url, String(contexts.length)) };
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().open();
+    latest().end(4001, true, 'unauthorized');
+    await wait(100);
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await settle();
+    feed.reload();
+    await settle();
+    room.set('random');
+    await settle();
+    expect(contexts).toEqual([
+      { url: 'wss://example.com/rooms/general', attempt: 0, lastClose: undefined },
+      {
+        url: 'wss://example.com/rooms/general',
+        attempt: 1,
+        lastClose: { code: 4001, reason: 'unauthorized' },
+      },
+      { url: 'wss://example.com/rooms/general', attempt: 2, lastClose: { code: 1006, reason: '' } },
+      { url: 'wss://example.com/rooms/general', attempt: 0, lastClose: undefined },
+      { url: 'wss://example.com/rooms/random', attempt: 0, lastClose: undefined },
+    ]);
+  });
+
+  it('is asked again before every connect, so a refused ticket is never used twice', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let issued = 0;
+    create('wss://example.com/live', {
+      beforeConnect: ({ url }) => {
+        issued += 1;
+        return { url: withTicket(url, `ticket-${String(issued)}`) };
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    // A refused ticket fails the handshake: an HTTP 401 reaches the client as a 1006 close.
+    latest().end(1006, false);
+    await wait(100);
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await settle();
+    expect(FakeSocket.sockets.map((socket) => socket.url)).toEqual([
+      'wss://example.com/live?ticket=ticket-1',
+      'wss://example.com/live?ticket=ticket-2',
+      'wss://example.com/live?ticket=ticket-3',
+    ]);
+  });
+
+  it('keeps the backoff growing when it rewrites the URL and each socket is refused', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    const feed = create('wss://example.com/live', {
+      beforeConnect: ({ url, attempt }) => ({ url: withTicket(url, String(attempt)) }),
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    for (let retry = 0; retry < 3; retry++) {
+      latest().open();
+      latest().end(4001, true, 'unauthorized');
+      await wait(100);
+    }
+    expect(attempts).toEqual([1, 2, 3]);
+    expect(feed.attempt()).toBe(3);
+  });
+
+  it('retries a hook that rejects with the backoff, as a failed attempt, with what it threw as error()', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const offline = new TypeError('Network request failed');
+    const contexts: SeenContext[] = [];
+    const attempts: number[] = [];
+    const whens: unknown[] = [];
+    const feed = create('wss://example.com/live', {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        return contexts.length === 1 ? Promise.reject(offline) : {};
+      },
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+        when: (close) => {
+          whens.push(close);
+          return true;
+        },
+      },
+    });
+    await settle();
+    expect(feed.status()).toBe('error');
+    expect(feed.error()).toBe(offline);
+    expect(feed.reconnecting()).toBe(true);
+    expect(feed.attempt()).toBe(1);
+    expect(FakeSocket.sockets).toHaveLength(0);
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+    expect(attempts).toEqual([1]);
+    expect(whens).toEqual([]);
+    expect(contexts).toEqual([
+      { url: 'wss://example.com/live', attempt: 0, lastClose: undefined },
+      { url: 'wss://example.com/live', attempt: 1, lastClose: undefined },
+    ]);
+  });
+
+  it('retries a hook that throws synchronously as one that rejects', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        if (calls === 1) throw new Error('no ticket yet');
+        return {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    expect(feed.error()).toEqual(new Error('no ticket yet'));
+    expect(feed.reconnecting()).toBe(true);
+    await wait(100);
+    expect(FakeSocket.sockets).toHaveLength(1);
+  });
+
+  it('makes what a hook throws that is not an Error into one', async () => {
+    const feed = create('wss://example.com/live', {
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- a hook that rejects with a string, as some fetch wrappers do
+      beforeConnect: () => Promise.reject('no ticket'),
+    });
+    await settle();
+    expect(feed.error()).toEqual(new Error('no ticket'));
+  });
+
+  it('leaves a hook that rejects without reconnect in its error state, and asks no backoff', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        return Promise.reject(new Error('offline'));
+      },
+    });
+    await settle();
+    await wait(60_000);
+    expect(feed.status()).toBe('error');
+    expect(feed.reconnecting()).toBe(false);
+    expect(calls).toBe(1);
+  });
+
+  it('stops for a StopConnectingError: no retry, until reload() or a new URL asks again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const contexts: SeenContext[] = [];
+    let signedIn = false;
+    const room = signal('general');
+    const feed = create(() => `wss://example.com/rooms/${room()}`, {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        if (!signedIn) throw new StopConnectingError(new SessionClosedError());
+        return {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    expect(feed.status()).toBe('error');
+    expect(feed.error()).toBeInstanceOf(StopConnectingError);
+    expect(feed.error()?.cause).toEqual(new SessionClosedError());
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    await wait(60_000);
+    expect(contexts).toHaveLength(1);
+    expect(FakeSocket.sockets).toHaveLength(0);
+
+    signedIn = true;
+    feed.reload();
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(1);
+    signedIn = false;
+    room.set('random');
+    await settle();
+    expect(contexts.map((context) => context.attempt)).toEqual([0, 0, 0]);
+    expect(feed.error()).toBeInstanceOf(StopConnectingError);
+  });
+
+  it('ends a retry under way when the hook stops it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let signedIn = true;
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        if (!signedIn) return Promise.reject(new StopConnectingError(new SessionClosedError()));
+        return {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().open();
+    signedIn = false;
+    latest().end(1006, false);
+    await settle();
+    expect(feed.reconnecting()).toBe(true);
+    await wait(100);
+    expect(calls).toBe(2);
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    expect(feed.error()).toBeInstanceOf(StopConnectingError);
+    await wait(60_000);
+    expect(calls).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('aborts its signal for a new URL and destroy(), and opens no socket for an answer that comes after', async () => {
+    const answers: Deferred<WebSocketConnectTarget>[] = [];
+    const signals: AbortSignal[] = [];
+    const room = signal('a');
+    const feed = create(() => `wss://example.com/${room()}`, {
+      beforeConnect: ({ signal: abortSignal }) => {
+        signals.push(abortSignal);
+        const answer = deferred<WebSocketConnectTarget>();
+        answers.push(answer);
+        return answer.promise;
+      },
+    });
+    await settle();
+    room.set('b');
+    await settle();
+    expect(signals[0]?.aborted).toBe(true);
+    // As without the hook, reload() does nothing while the resource connects.
+    expect(feed.reload()).toBe(false);
+    feed.destroy();
+    await settle();
+    expect(signals).toHaveLength(2);
+    expect(signals[1]?.aborted).toBe(true);
+    for (const answer of answers) answer.resolve({});
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(0);
+    expect(feed.readyState()).toBe(3);
+  });
+
+  it("stops reconnecting for a new URL while a retry's hook runs, and asks again from attempt 0", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const contexts: SeenContext[] = [];
+    const room = signal('a');
+    const feed = create(() => `wss://example.com/${room()}`, {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        return contexts.length === 2 ? new Promise<WebSocketConnectTarget>(() => undefined) : {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    expect(feed.reconnecting()).toBe(true);
+    room.set('b');
+    await settle();
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    expect(contexts.map(({ url, attempt }) => ({ url, attempt }))).toEqual([
+      { url: 'wss://example.com/a', attempt: 0 },
+      { url: 'wss://example.com/a', attempt: 1 },
+      { url: 'wss://example.com/b', attempt: 0 },
+    ]);
+  });
+
+  it("doesn't retry, or show, a hook that rejects once its connect was cancelled", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const answers: Deferred<WebSocketConnectTarget>[] = [];
+    let backoffs = 0;
+    const room = signal('a');
+    const feed = create(() => `wss://example.com/${room()}`, {
+      beforeConnect: () => {
+        const answer = deferred<WebSocketConnectTarget>();
+        answers.push(answer);
+        return answer.promise;
+      },
+      reconnect: {
+        backoff: () => {
+          backoffs += 1;
+          return 100;
+        },
+      },
+    });
+    await settle();
+    room.set('b');
+    await settle();
+    answers[0]?.reject(new DOMException('The operation was aborted.', 'AbortError'));
+    await wait(60_000);
+    expect(backoffs).toBe(0);
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.status()).toBe('loading');
+    expect(feed.error()).toBeUndefined();
+    expect(answers).toHaveLength(2);
+  });
+
+  it("keeps counting while each retry's hook rejects, until a socket opens", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const attempts: number[] = [];
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        return calls <= 2 ? Promise.reject(new Error('offline')) : {};
+      },
+      reconnect: {
+        backoff: (attempt) => {
+          attempts.push(attempt);
+          return 100;
+        },
+      },
+    });
+    await settle();
+    await wait(100);
+    expect(feed.attempt()).toBe(2);
+    await wait(100);
+    expect(attempts).toEqual([1, 2]);
+    expect(feed.reconnecting()).toBe(true);
+    expect(feed.attempt()).toBe(2);
+    latest().open();
+    await settle();
+    expect(feed.reconnecting()).toBe(false);
+  });
+
+  it('times only the handshake: connectTimeout starts with the socket, not while the hook runs', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const feed = create('wss://example.com/live', {
+      connectTimeout: 2000,
+      beforeConnect: () =>
+        new Promise<WebSocketConnectTarget>((resolve) => {
+          setTimeout(() => {
+            resolve({});
+          }, 5000);
+        }),
+    });
+    await settle();
+    await wait(4999);
+    expect(feed.status()).toBe('loading');
+    expect(FakeSocket.sockets).toHaveLength(0);
+    await wait(1);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    await wait(1999);
+    expect(feed.status()).toBe('loading');
+    await wait(1);
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+  });
+
+  it('is never called while the URL is undefined, as on the server', async () => {
+    let calls = 0;
+    const feed = create(() => undefined, {
+      beforeConnect: () => {
+        calls += 1;
+        return {};
+      },
+    });
+    await settle();
+    expect(feed.status()).toBe('idle');
+    expect(calls).toBe(0);
+  });
+
+  it("runs untracked: a signal it reads doesn't reconnect a healthy socket when it changes", async () => {
+    const token = signal('one');
+    create('wss://example.com/live', {
+      beforeConnect: ({ url }) => ({ url: withTicket(url, token()) }),
+    });
+    await settle();
+    latest().open();
+    token.set('two');
+    await settle();
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(latest().closedWith).toBeUndefined();
+  });
+});
+
+describe('StopConnectingError', () => {
+  it('says that beforeConnect stopped it, why, and what connects again', () => {
+    const stop = new StopConnectingError(new SessionClosedError());
+    expect(stop.name).toBe('StopConnectingError');
+    expect(stop.message).toBe(
+      'beforeConnect stopped connecting: This session has been closed. The resource connects again when its URL changes or reload() is called.',
+    );
+    expect(stop.cause).toEqual(new SessionClosedError());
+  });
+
+  it('says so without a cause, and with one that is not an Error', () => {
+    expect(new StopConnectingError({ code: 'signed-out' }).message).toBe(
+      'beforeConnect stopped connecting. The resource connects again when its URL changes or reload() is called.',
+    );
+    expect(new StopConnectingError().message).toBe(
+      'beforeConnect stopped connecting. The resource connects again when its URL changes or reload() is called.',
+    );
+    expect(new StopConnectingError('signed out of v2.1.').message).toBe(
+      'beforeConnect stopped connecting: signed out of v2.1. The resource connects again when its URL changes or reload() is called.',
+    );
   });
 });
 
