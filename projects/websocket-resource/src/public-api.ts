@@ -1,8 +1,11 @@
 export {
   exponentialBackoff,
+  StopConnectingError,
   webSocketResource,
   WebSocketResourceError,
   type ExponentialBackoffOptions,
+  type WebSocketConnectContext,
+  type WebSocketConnectTarget,
   type WebSocketMessageData,
   type WebSocketReconnectOptions,
   type WebSocketResourceOptions,
