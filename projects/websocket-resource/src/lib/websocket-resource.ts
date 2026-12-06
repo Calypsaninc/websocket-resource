@@ -33,17 +33,24 @@ export interface WebSocketConnectContext {
    */
   readonly attempt: number;
   /**
-   * The close that ended the socket before this retry, such as a server's
-   * 4001 for a stale credential, or a 1006 for a refused handshake. It's
-   * `undefined` for a first connect, `reload()` or a new URL, and for a
-   * retry after `beforeConnect` itself failed, since no socket closed.
+   * The close that ended the last socket before this retry, such as a
+   * server's 4001 for a stale credential, or a 1006 for a refused
+   * handshake. A retry after `beforeConnect` itself failed keeps the close
+   * before that failure, so a 4001 followed by a failed refresh still says
+   * 4001. It's `undefined` for a first connect, `reload()` or a new URL, and
+   * while no socket of this run of retries has closed. It may be a plain
+   * object with `type`, `code`, `reason` and `wasClean` rather than a real
+   * `CloseEvent`: the resource makes one for a `connectTimeout`, as some
+   * platforms have no `CloseEvent` constructor.
    */
   readonly lastClose: CloseEvent | undefined;
   /**
-   * Aborted when the app no longer wants this connect: a new URL, or
-   * `destroy()` (`reload()` does nothing while the resource is connecting).
-   * Pass it to a fetch to cancel it; what the hook returns or throws after
-   * it's aborted is ignored.
+   * Aborted when this connect is no longer wanted: a new URL, `reload()`
+   * (which starts a fresh connect, even while this hook runs) or
+   * `destroy()`, and once the hook has failed or stopped. Pass it to a
+   * fetch to cancel it. What the hook returns or throws after it's aborted
+   * is ignored, so a hook that never settles can always be left behind
+   * with `reload()`.
    */
   readonly signal: AbortSignal;
 }
@@ -113,7 +120,8 @@ export interface WebSocketResourceOptions<T> {
    * don't reconnect anything.
    *
    * While it runs, `status()` is `loading` (or `reloading`), there's no
-   * socket, and `connectTimeout` hasn't started. What it throws, or rejects
+   * socket, and `connectTimeout` hasn't started; `reload()` abandons it and
+   * starts a fresh connect. What it throws, or rejects
    * with, is the resource's `error()`, and counts as a failed attempt, which
    * `reconnect` retries with its backoff (`reconnect.when` isn't asked: it
    * judges closes); a {@link StopConnectingError} stops connecting instead.
@@ -457,6 +465,35 @@ const closeError = (close: {
   new WebSocketResourceError(close.code ?? ABNORMAL_CLOSURE, close.reason ?? '');
 
 /**
+ * Waits for `work`, or for `signal` to abort, whichever comes first, so a
+ * cancelled wait settles even when `work` never does.
+ *
+ * @param work - A value, or a promise of one.
+ * @param signal - The signal that ends the wait.
+ * @returns What `work` gave.
+ * @throws What `work` rejected with, or the signal's reason once it aborts,
+ *   as an `Error`.
+ */
+const settledOrAborted = <R>(work: R | PromiseLike<R>, signal: AbortSignal): Promise<R> =>
+  new Promise<R>((resolve, reject) => {
+    /** Ends the wait with the signal's reason. */
+    const abandon = (): void => {
+      reject(asError(signal.reason));
+    };
+    signal.addEventListener('abort', abandon, { once: true });
+    Promise.resolve(work).then(
+      (value) => {
+        signal.removeEventListener('abort', abandon);
+        resolve(value);
+      },
+      (thrown: unknown) => {
+        signal.removeEventListener('abort', abandon);
+        reject(asError(thrown));
+      },
+    );
+  });
+
+/**
  * Turns what a `parse` threw into the resource's error.
  *
  * @param thrown - What was thrown.
@@ -585,6 +622,8 @@ export function webSocketResource<T>(
   let destroyed = false;
   // The close that led to the retry waiting or connecting, for beforeConnect.
   let lastCloseBeforeRetry: CloseEvent | undefined;
+  // While beforeConnect runs: abandons it and asks again, for reload().
+  let restartBeforeConnect: (() => void) | undefined;
 
   /**
    * Calls one of the caller's callbacks, giving what it throws to Angular's
@@ -646,7 +685,8 @@ export function webSocketResource<T>(
     attemptsSinceStableSocket = next;
     attempt.set(next);
     reconnecting.set(true);
-    lastCloseBeforeRetry = close;
+    // A failed beforeConnect keeps the close before it, such as a 4001.
+    if (close) lastCloseBeforeRetry = close;
     retry = setTimeout(() => {
       retry = undefined;
       if (destroyed) {
@@ -708,7 +748,18 @@ export function webSocketResource<T>(
       const value: WritableSignal<ResourceStreamItem<T | undefined>> = signal({
         value: defaultValue,
       });
-      const opened = new WebSocket(to, socketProtocols);
+      let opened: WebSocket;
+      try {
+        opened = new WebSocket(to, socketProtocols);
+      } catch (thrown) {
+        // As for a bad URL or subprotocol beforeConnect gave, such as a
+        // token with base64 padding: it's a failed attempt, retried with the
+        // backoff, since the next answer may be good. The resource's own URL
+        // throws only on a first connect, where there's no retry to end.
+        if (beforeConnect) retryAfter(target);
+        reject(asError(thrown));
+        return;
+      }
       socket = opened;
       let open = false;
       // Ends this socket if it hasn't opened within connectTimeout.
@@ -770,6 +821,8 @@ export function webSocketResource<T>(
             readyState.set(CLOSED);
             protocol.set('');
           }
+          // The next socket would take binaryType no better.
+          stopRetrying();
           reject(asError(thrown));
           return;
         }
@@ -891,7 +944,8 @@ export function webSocketResource<T>(
    * Asks `beforeConnect` where to connect, then opens that socket. What it
    * throws fails the attempt, which `reconnect` retries, unless it's a
    * {@link StopConnectingError}; what it returns or throws once the app has
-   * cancelled the attempt opens nothing and retries nothing.
+   * cancelled the attempt opens nothing and retries nothing. `reload()`
+   * while it runs abandons it, and asks again from attempt 0.
    *
    * @param hook - The `beforeConnect` option.
    * @param target - The resource's URL.
@@ -903,23 +957,53 @@ export function webSocketResource<T>(
     target: string | URL,
     abortSignal: AbortSignal,
   ): Promise<Signal<ResourceStreamItem<T | undefined>>> => {
-    let answer: WebSocketConnectTarget;
-    try {
-      answer = await hook({
-        url: target,
-        attempt: attempt(),
-        lastClose: lastCloseBeforeRetry,
-        signal: abortSignal,
-      });
-    } catch (thrown) {
-      // Angular drops what a cancelled attempt's stream settles with.
-      if (abortSignal.aborted) throw thrown;
-      if (thrown instanceof StopConnectingError) stopRetrying();
-      else retryAfter(target);
-      throw asError(thrown);
+    for (;;) {
+      // The hook's own signal: aborted with the resource's, by reload(),
+      // and once the hook has failed.
+      const hookAbort = new AbortController();
+      /** Aborts the hook's signal with the resource's. */
+      const forwardAbort = (): void => {
+        hookAbort.abort(abortSignal.reason);
+      };
+      abortSignal.addEventListener('abort', forwardAbort);
+      /** Abandons this hook, for reload(). */
+      const restart = (): void => {
+        hookAbort.abort(
+          new DOMException(
+            'reload() started a fresh connect; this one is abandoned.',
+            'AbortError',
+          ),
+        );
+      };
+      restartBeforeConnect = restart;
+      let answer: WebSocketConnectTarget;
+      try {
+        answer = await settledOrAborted(
+          hook({
+            url: target,
+            attempt: attempt(),
+            lastClose: lastCloseBeforeRetry,
+            signal: hookAbort.signal,
+          }),
+          hookAbort.signal,
+        );
+      } catch (thrown) {
+        // Angular drops what a cancelled attempt's stream settles with.
+        if (abortSignal.aborted) throw thrown;
+        // reload() abandoned it, and has already stopped any retry.
+        if (hookAbort.signal.aborted) continue;
+        hookAbort.abort(
+          new DOMException('beforeConnect failed, so its connect is over.', 'AbortError'),
+        );
+        if (thrown instanceof StopConnectingError) stopRetrying();
+        else retryAfter(target);
+        throw asError(thrown);
+      } finally {
+        abortSignal.removeEventListener('abort', forwardAbort);
+        if (restartBeforeConnect === restart) restartBeforeConnect = undefined;
+      }
+      return connect(target, answer.url ?? target, answer.protocols ?? protocols, abortSignal);
     }
-    if (abortSignal.aborted) throw abortSignal.reason;
-    return connect(target, answer.url ?? target, answer.protocols ?? protocols, abortSignal);
   };
 
   const ref = resource<T | undefined, string | URL | undefined>({
@@ -955,11 +1039,17 @@ export function webSocketResource<T>(
     attempt: attempt.asReadonly(),
     /**
      * Closes any current socket with 1000, stops any pending reconnect, and
-     * connects again to the same URL.
+     * connects again to the same URL; while `beforeConnect` runs, abandons
+     * it and asks it again.
      *
      * @returns Whether a reload was started.
      */
     reload(): boolean {
+      if (restartBeforeConnect) {
+        stopRetrying();
+        restartBeforeConnect();
+        return true;
+      }
       const started = originalReload();
       if (started) stopRetrying();
       return started;
@@ -979,9 +1069,11 @@ export function webSocketResource<T>(
      */
     send(data: WebSocketSendData): void {
       if (socket?.readyState !== OPEN) {
-        const message = !socket
-          ? "Failed to execute 'send' on 'WebSocket': There is no socket: the resource has no URL, or is closed."
-          : "Failed to execute 'send' on 'WebSocket': The socket is not open.";
+        const message = socket
+          ? "Failed to execute 'send' on 'WebSocket': The socket is not open."
+          : restartBeforeConnect
+            ? "Failed to execute 'send' on 'WebSocket': There is no socket yet: beforeConnect hasn't answered."
+            : "Failed to execute 'send' on 'WebSocket': There is no socket: the resource has no URL, or is closed.";
         throw new DOMException(message, 'InvalidStateError');
       }
       socket.send(data);

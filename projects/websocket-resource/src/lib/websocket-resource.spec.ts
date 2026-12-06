@@ -123,6 +123,48 @@ class CloseThrowsWhileConnectingSocket extends FakeSocket {
 }
 
 /**
+ * A fake socket that refuses a subprotocol that isn't an HTTP token, as a
+ * browser's `new WebSocket()` does, with a `SyntaxError`.
+ */
+class TokenCheckingSocket extends FakeSocket {
+  /**
+   * Opens the socket, or throws for a subprotocol with a character an HTTP
+   * token can't have, such as base64 padding's `=`.
+   *
+   * @param url - The URL.
+   * @param protocols - The subprotocols.
+   * @throws A `DOMException` named `SyntaxError` for such a subprotocol.
+   */
+  constructor(url: string, protocols?: string | string[]) {
+    const refused = [protocols ?? []].flat().find((name) => !/^[!#$%&'*+\-.^_`|~\w]+$/.test(name));
+    if (refused !== undefined) {
+      throw new DOMException(`The subprotocol '${refused}' is invalid.`, 'SyntaxError');
+    }
+    super(url, protocols);
+  }
+}
+
+/** A fake socket whose `binaryType` can't be set, from the second socket on. */
+class BinaryTypeFailsAfterFirstSocket extends FakeSocket {
+  /**
+   * Makes `binaryType` throw on assignment, except on the first socket.
+   *
+   * @param url - The URL.
+   * @param protocols - The subprotocols.
+   */
+  constructor(url: string, protocols?: string | string[]) {
+    super(url, protocols);
+    if (FakeSocket.sockets.length > 1) {
+      Object.defineProperty(this, 'binaryType', {
+        set: () => {
+          throw new Error('binaryType refused');
+        },
+      });
+    }
+  }
+}
+
+/**
  * Runs the resource's effects and the promises its stream settles: a
  * resource still loading keeps the app from being stable, so this doesn't
  * wait for that. Under fake timers, it moves them on by nothing.
@@ -1131,6 +1173,36 @@ describe('webSocketResource', () => {
   });
 });
 
+describe('reconnecting, and the URL turning undefined', () => {
+  it('stops a second retry when the URL turns undefined while it waits, after a first retry opened', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const room = signal<string | undefined>('a');
+    const feed = create(
+      () => {
+        const name = room();
+        return name ? `wss://example.com/${name}` : undefined;
+      },
+      { reconnect: { backoff: () => 100 } },
+    );
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(100);
+    latest().open();
+    await settle();
+    latest().end(1006, false);
+    await settle();
+    expect(feed.reconnecting()).toBe(true);
+    room.set(undefined);
+    await settle();
+    expect(feed.status()).toBe('idle');
+    expect(feed.reconnecting()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    await wait(60_000);
+    expect(FakeSocket.sockets).toHaveLength(2);
+  });
+});
+
 describe('reconnecting after a socket that closes straight after it opens', () => {
   it('keeps counting attempts, so the backoff grows, when each socket closes at once, as for an auth close', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -1888,7 +1960,7 @@ describe('beforeConnect', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('aborts its signal for a new URL and destroy(), and opens no socket for an answer that comes after', async () => {
+  it('aborts its signal for a new URL, reload() and destroy(), and opens no socket for an answer that comes after', async () => {
     const answers: Deferred<WebSocketConnectTarget>[] = [];
     const signals: AbortSignal[] = [];
     const room = signal('a');
@@ -1904,16 +1976,213 @@ describe('beforeConnect', () => {
     room.set('b');
     await settle();
     expect(signals[0]?.aborted).toBe(true);
-    // As without the hook, reload() does nothing while the resource connects.
-    expect(feed.reload()).toBe(false);
+    expect(feed.reload()).toBe(true);
+    await settle();
+    expect(signals[1]?.aborted).toBe(true);
     feed.destroy();
     await settle();
-    expect(signals).toHaveLength(2);
-    expect(signals[1]?.aborted).toBe(true);
+    expect(signals).toHaveLength(3);
+    expect(signals[2]?.aborted).toBe(true);
     for (const answer of answers) answer.resolve({});
     await settle();
     expect(FakeSocket.sockets).toHaveLength(0);
     expect(feed.readyState()).toBe(3);
+  });
+
+  it('abandons a hook that never settles on reload(), and asks again from attempt 0', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const contexts: SeenContext[] = [];
+    const signals: AbortSignal[] = [];
+    const feed = create('wss://example.com/live', {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        signals.push(context.signal);
+        return contexts.length === 2 ? new Promise<WebSocketConnectTarget>(() => undefined) : {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().end(1006, false);
+    await wait(100);
+    expect(feed.reconnecting()).toBe(true);
+    expect(feed.status()).toBe('reloading');
+    expect(feed.reload()).toBe(true);
+    await settle();
+    const reason = signals[1]?.reason as DOMException;
+    expect(reason.message).toBe('reload() started a fresh connect; this one is abandoned.');
+    expect(reason.name).toBe('AbortError');
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    expect(contexts.map(({ attempt }) => attempt)).toEqual([0, 1, 0]);
+    expect(FakeSocket.sockets).toHaveLength(2);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it('aborts the signal of a hook that failed or stopped', async () => {
+    const signals: AbortSignal[] = [];
+    create('wss://example.com/failed', {
+      beforeConnect: ({ signal: hookSignal }) => {
+        signals.push(hookSignal);
+        return Promise.reject(new Error('offline'));
+      },
+    });
+    create('wss://example.com/stopped', {
+      beforeConnect: ({ signal: hookSignal }) => {
+        signals.push(hookSignal);
+        throw new StopConnectingError();
+      },
+    });
+    await settle();
+    expect(signals.map((hookSignal) => hookSignal.aborted)).toEqual([true, true]);
+    const reason = signals[0]?.reason as DOMException;
+    expect(reason.message).toBe('beforeConnect failed, so its connect is over.');
+    expect(reason.name).toBe('AbortError');
+  });
+
+  it('says why send() fails: no URL, or a socket not open yet', async () => {
+    const room = signal<string | undefined>(undefined);
+    const feed = create(() => room());
+    await settle();
+    expect(() => {
+      feed.send('nobody');
+    }).toThrow(
+      "Failed to execute 'send' on 'WebSocket': There is no socket: the resource has no URL, or is closed.",
+    );
+    room.set('wss://example.com/live');
+    await settle();
+    expect(() => {
+      feed.send('early');
+    }).toThrow("Failed to execute 'send' on 'WebSocket': The socket is not open.");
+  });
+
+  it("says send() has no socket yet while the hook hasn't answered", async () => {
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => new Promise<WebSocketConnectTarget>(() => undefined),
+    });
+    await settle();
+    expect(() => {
+      feed.send('early');
+    }).toThrow(
+      "Failed to execute 'send' on 'WebSocket': There is no socket yet: beforeConnect hasn't answered.",
+    );
+  });
+
+  it('keeps the close before a failed hook for the next one, as a 4001 then a failed refresh', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const contexts: SeenContext[] = [];
+    create('wss://example.com/live', {
+      beforeConnect: (context) => {
+        contexts.push(seen(context));
+        return contexts.length === 2 ? Promise.reject(new Error('refresh failed')) : {};
+      },
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().open();
+    latest().end(4001, true, 'unauthorized');
+    await wait(100);
+    await wait(100);
+    expect(contexts.map(({ attempt, lastClose }) => ({ attempt, code: lastClose?.code }))).toEqual([
+      { attempt: 0, code: undefined },
+      { attempt: 1, code: 4001 },
+      { attempt: 2, code: 4001 },
+    ]);
+  });
+
+  it('gives up on a hook that keeps failing once backoff does', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        return Promise.reject(new Error(`offline ${String(calls)}`));
+      },
+      reconnect: { backoff: (attempt) => (attempt < 2 ? 100 : undefined) },
+    });
+    await settle();
+    await wait(100);
+    expect(calls).toBe(2);
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    expect(feed.error()).toEqual(new Error('offline 2'));
+    await wait(60_000);
+    expect(calls).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retries a subprotocol the hook gives that WebSocket refuses, as a token with base64 padding', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('WebSocket', TokenCheckingSocket);
+    const tokens = ['bearer.good', 'bearer.ab==', 'bearer.again'];
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => ({ protocols: [tokens.shift() ?? 'bearer.none'] }),
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(100);
+    expect(feed.status()).toBe('error');
+    expect(feed.error()?.message).toContain("The subprotocol 'bearer.ab==' is invalid.");
+    expect(feed.reconnecting()).toBe(true);
+    expect(feed.attempt()).toBe(2);
+    await wait(100);
+    expect(latest().protocols).toEqual(['bearer.again']);
+    latest().open();
+    await settle();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it('stops retrying when a retry socket refuses binaryType, rather than reconnecting forever', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('WebSocket', BinaryTypeFailsAfterFirstSocket);
+    const feed = create('wss://example.com/live', {
+      binaryType: 'arraybuffer',
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(100);
+    expect(feed.error()?.message).toBe('binaryType refused');
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+  });
+
+  it("doesn't retry the resource's own subprotocols when WebSocket refuses them", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('WebSocket', TokenCheckingSocket);
+    const feed = create('wss://example.com/live', {
+      protocols: ['bearer.ab=='],
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    expect(feed.error()?.message).toContain("The subprotocol 'bearer.ab==' is invalid.");
+    expect(feed.reconnecting()).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops retrying a refused subprotocol once backoff gives up', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.stubGlobal('WebSocket', TokenCheckingSocket);
+    let calls = 0;
+    const feed = create('wss://example.com/live', {
+      beforeConnect: () => {
+        calls += 1;
+        return { protocols: [calls === 1 ? 'bearer.good' : 'bearer.ab=='] };
+      },
+      reconnect: { backoff: (attempt) => (attempt < 2 ? 100 : undefined) },
+    });
+    await settle();
+    latest().open();
+    latest().end(1006, false);
+    await wait(100);
+    expect(feed.error()?.message).toContain("The subprotocol 'bearer.ab==' is invalid.");
+    expect(feed.reconnecting()).toBe(false);
+    expect(feed.attempt()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("stops reconnecting for a new URL while a retry's hook runs, and asks again from attempt 0", async () => {
