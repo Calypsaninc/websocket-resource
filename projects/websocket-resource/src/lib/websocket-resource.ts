@@ -72,9 +72,10 @@ export interface WebSocketResourceOptions<T> {
    * default, or `false` to wait as long as the platform does. A socket that
    * hasn't opened by then is closed, and ends as one that failed to connect
    * does: a {@link WebSocketResourceError} with code 1006 and the reason
-   * `'connect timeout'`, after which `reconnect`, if on, takes over. When
-   * the app's JS thread was frozen past the deadline, as iOS freezes an app
-   * in the background, the socket gets another second after the thread
+   * `'connect timeout'`, after which `reconnect`, if on, takes over. It's
+   * wall-clock time, except that a timer that fires more than a second past
+   * due, because the app's JS thread was frozen (as iOS freezes an app in
+   * the background), gives the socket one more second after the thread
    * resumes, so a handshake that completed meanwhile opens.
    */
   readonly connectTimeout?: number | false;
