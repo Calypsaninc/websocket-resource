@@ -314,7 +314,7 @@ export class Connection {
 }
 ```
 
-`reload()` connects at once, and ends the reconnecting: if that socket drops too, the count starts again from 1. While a retry is connecting, `status()` is `reloading`, and `reload()` does nothing.
+`reload()` connects at once, and ends the reconnecting: if that socket drops too, the count starts again from 1. While a retry is connecting, `status()` is `reloading`, and `reload()` does nothing, except while `beforeConnect` runs, where it abandons the hook and asks again (see [Authorising each connect](#authorising-each-connect)).
 
 ### Authorising each connect
 
@@ -324,7 +324,7 @@ A socket's credential usually can't go in a header: a browser's `WebSocket` take
 
 ```ts
 import { Injectable, inject, signal } from '@angular/core';
-import { webSocketResource } from '@calypsan/websocket-resource';
+import { StopConnectingError, webSocketResource } from '@calypsan/websocket-resource';
 
 @Injectable({ providedIn: 'root' })
 export class LiveRoom {
@@ -335,9 +335,19 @@ export class LiveRoom {
     () => (this.session.signedIn() ? `wss://api.example.com/live/${this.room()}` : undefined),
     {
       beforeConnect: async ({ url, signal }) => {
-        const response = await fetch('/api/socket-ticket', { method: 'POST', signal });
-        if (!response.ok) throw new Error(`No socket ticket: HTTP ${String(response.status)}.`);
+        const response = await fetch('/api/socket-ticket', {
+          method: 'POST',
+          // Cancelled by a new URL, reload() or destroy(), and given up after 5 s.
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        });
+        const refusal = new Error(`No socket ticket: HTTP ${String(response.status)}.`);
+        // Signed out or not allowed: retrying won't help.
+        if (response.status === 401 || response.status === 403) {
+          throw new StopConnectingError(refusal);
+        }
+        if (!response.ok) throw refusal; // a 5xx, say: retried with the backoff
         const { ticket } = (await response.json()) as { ticket: string };
+        // A copy, so the URL the resource was given is never changed.
         const withTicket = new URL(url);
         withTicket.searchParams.set('ticket', ticket);
         return { url: withTicket };
@@ -349,16 +359,18 @@ export class LiveRoom {
 ```
 
 - **When it runs.** Before every socket: the first, and each after `reload()`, a new URL or a reconnect. Each retry asks again, so a ticket is never used twice. A server that refuses one fails the handshake (an HTTP 401 reaches the client as a 1006 close), and the retry fetches a fresh one. It's never called while the URL is `undefined`, so returning `undefined` on the server still means no socket there.
-- **What it's given.** `url`, what the reactive URL gave; `attempt`, 0 for a first connect, `reload()` or a new URL and `n` for the `n`th retry; `lastClose`, the close that led to this retry, such as a server's 4001 for a stale token, to force a refresh rather than use a cached one; and `signal`, which a new URL or `destroy()` aborts (`reload()` does nothing while the resource is connecting). Pass `signal` to a fetch: what the hook returns or throws once it's aborted opens no socket and retries nothing.
+- **What it's given.** `url`, what the reactive URL gave; `attempt`, 0 for a first connect, `reload()` or a new URL and `n` for the `n`th retry; `lastClose`, the close that led to this retry, such as a server's 4001 for a stale token, to force a refresh rather than use a cached one; a retry after the hook itself failed keeps the close before it, so a 4001 then a failed refresh still says 4001, and it may be a plain object with `type`, `code`, `reason` and `wasClean` rather than a real `CloseEvent`; and `signal`, which a new URL, `reload()` or `destroy()` aborts, as does the hook's own failure. Pass `signal` to a fetch: what the hook returns or throws once it's aborted opens no socket and retries nothing.
 - **What it returns.** `{ url?, protocols? }`, either or both, synchronously or as a promise. What it leaves out is the resource's own URL and the `protocols` option.
-- **While it runs.** `status()` is `loading` (`reloading` for a retry), `readyState()` is `CLOSED`, and `send()` throws: there's no socket yet. `connectTimeout` hasn't started; it times only the handshake, from when the socket is made. The hook has `signal` for its own work, and should give up in good time.
+- **While it runs.** `status()` is `loading` (`reloading` for a retry), `readyState()` is `CLOSED`, and `send()` throws: there's no socket yet. `connectTimeout` hasn't started; it times only the handshake, from when the socket is made, so the hook should give up in good time on its own, as `AbortSignal.timeout()` does in the examples (`AbortSignal.any()` and `AbortSignal.timeout()` are in current browsers and Node 20; check that a native platform has them before relying on them there). `reload()` abandons a hook that's still running, even one that never settles, and asks it again from attempt 0, so a "Retry now" button always works.
 - **Untracked.** Signals it reads don't reconnect anything, so refreshing a token never touches an open socket: the next connect, whenever it comes, asks again.
 - **When it fails.** What it throws, or rejects with, is `error()`, and counts as a failed attempt: `reconnect` retries it after `backoff(attempt)`, as for a socket that failed to connect, since a ticket fetch on a flaky network fails as often as the socket does. `reconnect.when` isn't asked: it judges closes, and there was none. Without `reconnect`, the resource stays in its `error` state until `reload()` or a new URL.
 - **Stopping.** Some failures won't get better by retrying, such as a session that has closed. Throw a `StopConnectingError` for those, with the error that said so as its cause: the resource enters its `error` state with it, `reconnecting()` is `false`, and nothing connects until the URL changes or `reload()` is called. Its message says that, and why: `beforeConnect stopped connecting: This session has been closed. The resource connects again when its URL changes or reload() is called.`
 
-#### With better-auth-native
+#### With better-auth-native (planned)
 
-better-auth-native issues one-time socket tickets: `ticket()` answers `{ ticket, expiresAt }` from `POST /native/ticket`, good for about 30 seconds and one handshake, sent as `?ticket=`. Signed out, `ticket()` rejects with `SessionClosedError`; offline, with a transport error. The first should stop the socket, and the second be retried:
+**This wiring is planned, not yet usable:** `ticket()`, `injectLynxAuthorization()` and better-auth-angular's `/lynx` entry point haven't been released yet. It shows how the pieces are meant to fit once they are.
+
+better-auth-native is to issue one-time socket tickets: `ticket({ signal })` answers `{ ticket, expiresAt }` from `POST /native/ticket`, good for about 30 seconds and one handshake, sent as `?ticket=`. Signed out, `ticket()` rejects with `SessionClosedError`; offline, with a transport error. The first should stop the socket, and the second be retried:
 
 ```ts
 import { Injectable, signal } from '@angular/core';
@@ -372,9 +384,11 @@ export class LiveRoom {
   readonly room = signal('general');
 
   readonly socket = webSocketResource(() => `wss://api.example.com/live/${this.room()}`, {
-    beforeConnect: async ({ url }) => {
+    beforeConnect: async ({ url, signal }) => {
       try {
-        const { ticket } = await this.auth.ticket();
+        const { ticket } = await this.auth.ticket({
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        });
         const withTicket = new URL(url);
         withTicket.searchParams.set('ticket', ticket);
         return { url: withTicket };
@@ -393,7 +407,7 @@ A URL that turns `undefined` when the user signs out stops the socket too; the `
 
 #### A token in a subprotocol
 
-For a server that takes a token in a subprotocol instead, return the protocols:
+For a server that takes a token in a subprotocol instead, return the protocols. A subprotocol `new WebSocket()` refuses, such as one with base64 padding, throws a `SyntaxError`, which is a failed attempt like any other:
 
 ```ts
 beforeConnect: async () => ({ protocols: ['app.v1', `bearer.${await auth.accessToken()}`] }),

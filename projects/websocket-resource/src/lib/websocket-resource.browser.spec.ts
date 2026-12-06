@@ -338,16 +338,29 @@ describe('webSocketResource in a browser', () => {
     });
   });
 
-  it('never opens a socket with a ticket used before', async () => {
-    const ticket = `fresh-${crypto.randomUUID()}`;
-    const first = create(`${origin}/tickets?ticket=${ticket}`);
-    await until(() => {
-      expect(first.status()).toBe('resolved');
+  it('reconnects after a drop with a new ticket, as the server takes each one once', async () => {
+    const issued: string[] = [];
+    const live = create(`${origin}/tickets`, {
+      beforeConnect: ({ url }) => {
+        const ticket = `fresh-${crypto.randomUUID()}`;
+        issued.push(ticket);
+        const next = new URL(url);
+        next.searchParams.set('ticket', ticket);
+        return { url: next };
+      },
+      reconnect: { backoff: () => 20 },
     });
-    const again = create(`${origin}/tickets?ticket=${ticket}`);
     await until(() => {
-      expect(again.status()).toBe('error');
+      expect(live.status()).toBe('resolved');
     });
-    expect(again.error()).toEqual(new WebSocketResourceError(1006, ''));
+    live.send('drop');
+    await until(() => {
+      expect(opened).toHaveLength(2);
+      expect(live.status()).toBe('resolved');
+    });
+    expect(new Set(issued).size).toBe(2);
+    expect(opened.map(({ socket }) => new URL(socket.url).searchParams.get('ticket'))).toEqual(
+      issued,
+    );
   });
 });
