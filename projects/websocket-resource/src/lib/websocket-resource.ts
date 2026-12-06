@@ -72,7 +72,10 @@ export interface WebSocketResourceOptions<T> {
    * default, or `false` to wait as long as the platform does. A socket that
    * hasn't opened by then is closed, and ends as one that failed to connect
    * does: a {@link WebSocketResourceError} with code 1006 and the reason
-   * `'connect timeout'`, after which `reconnect`, if on, takes over.
+   * `'connect timeout'`, after which `reconnect`, if on, takes over. When
+   * the app's JS thread was frozen past the deadline, as iOS freezes an app
+   * in the background, the socket gets another second after the thread
+   * resumes, so a handshake that completed meanwhile opens.
    */
   readonly connectTimeout?: number | false;
   /** The value before the first message arrives. */
@@ -246,6 +249,34 @@ const DEFAULT_CONNECT_TIMEOUT = 10_000;
 
 /** The close reason of a socket that didn't open within `connectTimeout`. */
 const CONNECT_TIMEOUT_REASON = 'connect timeout';
+
+/**
+ * How far past due, in milliseconds, a connect timer may fire before the
+ * resource takes it that the app's JS thread was frozen meanwhile.
+ *
+ * @remarks
+ * iOS freezes a backgrounded app's JS thread within a second of it leaving
+ * the screen. On resume, the timers that came due while it was frozen fire
+ * first, before the socket events the platform queued meanwhile, so a
+ * handshake that completed during the freeze would be timed out before its
+ * `open` was seen (on the iOS Simulator: frozen 62 s, a handshake completed
+ * 24 s into it, then closed as a timeout 1 ms after resume). A busy but
+ * running thread delays a timer by milliseconds, or a few hundred at worst;
+ * a second is past that, and far short of any freeze.
+ */
+const FROZEN_THREAD_LATENESS = 1000;
+
+/**
+ * How long, in milliseconds, a socket whose connect timer fired late gets
+ * for the events queued while the thread was frozen to arrive, before it
+ * times out.
+ *
+ * @remarks
+ * On the iOS Simulator the events queued during a freeze arrived 16–61 ms
+ * after the thread thawed. A second is well past that, and costs a socket
+ * that really didn't open only a second more after a resume.
+ */
+const THAWED_THREAD_GRACE = 1000;
 
 /** What {@link exponentialBackoff} takes. */
 export interface ExponentialBackoffOptions {
@@ -703,9 +734,24 @@ export function webSocketResource<T>(
         ended(event);
       };
 
-      if (connectTimeout !== false) {
+      /**
+       * Ends this socket in `delay` ms unless it has opened by then. A timer
+       * that fires more than {@link FROZEN_THREAD_LATENESS} past due means
+       * the thread was frozen: the socket may have opened meanwhile, with
+       * its `open` queued behind this timer, so it waits
+       * {@link THAWED_THREAD_GRACE} more, and checks again, before ending it.
+       *
+       * @param delay - How long, in milliseconds.
+       */
+      const endUnlessOpenWithin = (delay: number): void => {
+        const timerMilliseconds = timerDelay(delay);
+        const due = Date.now() + timerMilliseconds;
         connectTimer = setTimeout(() => {
           connectTimer = undefined;
+          if (Date.now() - due > FROZEN_THREAD_LATENESS) {
+            endUnlessOpenWithin(THAWED_THREAD_GRACE);
+            return;
+          }
           // The socket is abandoned: nothing it does after is the resource's.
           // The resource settles first, so the outcome never rests on close().
           detach();
@@ -719,8 +765,9 @@ export function webSocketResource<T>(
             wasClean: false,
           } as CloseEvent);
           closeAbandoned();
-        }, timerDelay(connectTimeout));
-      }
+        }, timerMilliseconds);
+      };
+      if (connectTimeout !== false) endUnlessOpenWithin(connectTimeout);
     });
 
   const ref = resource<T | undefined, string | URL | undefined>({

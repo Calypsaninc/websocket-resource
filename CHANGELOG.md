@@ -2,6 +2,10 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- **Fix:** A connect timer that fires more than a second past due, because the app's JS thread was frozen (as iOS freezes an app in the background), no longer closes the socket at once: it waits one more second, and times out only if the socket still hasn't opened. On resume, iOS runs the timers that came due while the app was frozen before the socket events it queued meanwhile, so a handshake that completed in the background was closed as a `'connect timeout'`, and the app reconnected after a backoff (1.7 s after resume, and one extra handshake, on the iOS Simulator). A timer up to a second late still times out at once.
+
 ## 0.4.0 (2026-12-05)
 
 Fixes from running the package on devices with AngularLynx (`Calypsaninc/mobile-proving`).
