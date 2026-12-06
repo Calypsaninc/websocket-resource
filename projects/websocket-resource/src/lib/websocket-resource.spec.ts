@@ -1433,6 +1433,113 @@ describe('connectTimeout', () => {
   });
 });
 
+/**
+ * Freezes the app's JS thread, as iOS does to an app in the background: the
+ * wall clock moves on by `ms`, and no timer runs. Timers that came due
+ * meanwhile fire on the next turn, ahead of the socket events the platform
+ * queued. Needs fake timers that fake `Date`.
+ *
+ * @param ms - How long the thread stays frozen, in milliseconds.
+ */
+const freeze = (ms: number): void => {
+  vi.setSystemTime(Date.now() + ms);
+};
+
+/**
+ * Queues `deliver` behind every timer due at `ms` from now: as the socket
+ * event a platform queued while the thread was frozen, which runs after the
+ * timers that came due meanwhile.
+ *
+ * @param ms - When, in milliseconds, matching the timer it must follow.
+ * @param deliver - The event.
+ */
+const queueBehindTimers = (ms: number, deliver: () => void): void => {
+  setTimeout(deliver, ms);
+};
+
+describe('connectTimeout across a frozen JS thread (iOS suspending the app)', () => {
+  it('lets a handshake that completed while the thread was frozen open, rather than timing it out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const closes: unknown[] = [];
+    let opens = 0;
+    const feed = create('wss://example.com/feed', {
+      connectTimeout: 10_000,
+      onOpen: () => {
+        opens += 1;
+      },
+      reconnect: {
+        backoff: () => 1000,
+        when: (close) => {
+          closes.push({ code: close.code, reason: close.reason });
+          return true;
+        },
+      },
+    });
+    await settle();
+    const socket = latest();
+    // The handshake completes while frozen; the platform queues the open
+    // behind the connect timer, which comes due during the freeze.
+    queueBehindTimers(10_000, () => {
+      socket.open();
+    });
+    freeze(60_000);
+    await wait(10_000);
+    expect(socket.closedWith).toBeUndefined();
+    expect(closes).toEqual([]);
+    expect(opens).toBe(1);
+    expect(feed.status()).toBe('resolved');
+    expect(feed.readyState()).toBe(1);
+    expect(FakeSocket.sockets).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('times a handshake still not open a second after the thread thaws out, as a 1006 failure', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const feed = create('wss://example.com/feed', {
+      connectTimeout: 10_000,
+      reconnect: { backoff: () => 100 },
+    });
+    await settle();
+    const socket = latest();
+    freeze(60_000);
+    await wait(10_000);
+    expect(feed.status()).toBe('loading');
+    expect(socket.closedWith).toBeUndefined();
+    await wait(999);
+    expect(feed.status()).toBe('loading');
+    await wait(1);
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(socket.closedWith).toBe(1000);
+    expect(feed.reconnecting()).toBe(true);
+  });
+
+  it('waits again for a thread frozen a second time before the open it queued is seen', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const feed = create('wss://example.com/feed', { connectTimeout: 10_000 });
+    await settle();
+    const socket = latest();
+    freeze(60_000);
+    await wait(10_000);
+    queueBehindTimers(1000, () => {
+      socket.open();
+    });
+    freeze(30_000);
+    await wait(1000);
+    expect(socket.closedWith).toBeUndefined();
+    expect(feed.status()).toBe('resolved');
+  });
+
+  it('times out at once a timer up to a second late, as a busy thread delays one', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const feed = create('wss://example.com/feed', { connectTimeout: 10_000 });
+    await settle();
+    freeze(1000);
+    await wait(10_000);
+    expect(feed.error()).toEqual(new WebSocketResourceError(1006, 'connect timeout'));
+    expect(latest().closedWith).toBe(1000);
+  });
+});
+
 describe('timer delays', () => {
   it('rounds a fractional backoff up to whole milliseconds, which Lynx would fire at once', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
