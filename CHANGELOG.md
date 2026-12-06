@@ -2,6 +2,10 @@
 
 All notable changes to this package are recorded here. It follows [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- Docs: the README's "With better-auth-native" example now uses `NativeCredentials.ticket()` from better-auth-native 0.3.0, which shipped socket tickets, rather than the planned better-auth-angular entry point.
+
 ## 0.5.0 (2026-12-06)
 
 Authorise each connect, and keep a handshake that completed while iOS froze the app.
